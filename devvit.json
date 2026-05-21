@@ -1,0 +1,42 @@
+{
+  "$schema": "https://developers.reddit.com/schema/config-file.v1.json",
+  "name": "modlens-ai",
+  "post": {
+    "dir": "dist/client",
+    "entrypoints": {
+      "default": {
+        "inline": true,
+        "entry": "splash.html"
+      }
+    }
+  },
+  "server": {
+    "dir": "dist/server",
+    "entry": "index.cjs"
+  },
+  "menu": {
+    "items": [
+      {
+        "label": "ModLens-AI",
+        "description": "AI powered summary, translation, slang detection and hostility scoring",
+        "location": "post",
+        "forUserType": "moderator",
+        "endpoint": "/internal/menu/post-summary"
+      },
+      {
+        "label": "ModLens-AI",
+        "description": "AI powered comment thread analysis",
+        "location": "comment",
+        "forUserType": "moderator",
+        "endpoint": "/internal/menu/comment-summary"
+      }
+    ]
+  },
+  "triggers": {
+    "onAppInstall": "/internal/triggers/on-app-install"
+  },
+  "scripts": {
+    "dev": "vite build --watch",
+    "build": "vite build"
+  }
+}
