@@ -6,12 +6,12 @@ export const menu = new Hono();
 
 menu.post('/post-summary', async (c) => {
   try {
-    const postId = context.postId;
+    const subredditName = context.subredditName;
 
     return c.json<UiResponse>(
       {
-        showApp: true,
-        appName: 'default',
+        navigateTo: `https://www.reddit.com/r/${subredditName}/app/modlens-ai?source=post`,
+        showToast: `ModLensAI: Analyzing post...`,
       },
       200
     );
@@ -19,7 +19,7 @@ menu.post('/post-summary', async (c) => {
     console.error(`Error in post-summary handler: ${error}`);
     return c.json<UiResponse>(
       {
-        showToast: 'Failed to open ModLens-AI. Please try again.',
+        showToast: 'Failed to open ModLensAI. Please try again.',
       },
       400
     );
@@ -28,12 +28,12 @@ menu.post('/post-summary', async (c) => {
 
 menu.post('/comment-summary', async (c) => {
   try {
-    const commentId = context.commentId;
-    
+    const subredditName = context.subredditName;
+
     return c.json<UiResponse>(
       {
-        showApp: true,
-        appName: 'default',
+        navigateTo: `https://www.reddit.com/r/${subredditName}/app/modlens-ai?source=comment`,
+        showToast: `ModLensAI: Analyzing comment thread...`,
       },
       200
     );
@@ -41,7 +41,7 @@ menu.post('/comment-summary', async (c) => {
     console.error(`Error in comment-summary handler: ${error}`);
     return c.json<UiResponse>(
       {
-        showToast: 'Failed to open ModLens-AI. Please try again.',
+        showToast: 'Failed to open ModLensAI. Please try again.',
       },
       400
     );
