@@ -32,6 +32,21 @@ const languageOptions = ['English', 'Spanish', 'French', 'Portuguese'] as const;
 
 type LanguageOption = (typeof languageOptions)[number];
 
+const parseRedditPath = (pathname: string) => {
+  const segments = pathname.split('/').filter(Boolean);
+  const commentsIndex = segments.indexOf('comments');
+  const postId =
+    commentsIndex >= 0 && segments.length > commentsIndex + 1
+      ? segments[commentsIndex + 1]
+      : undefined;
+  const underscoreIndex = segments.indexOf('_');
+  const commentId =
+    underscoreIndex >= 0 && segments.length > underscoreIndex + 1
+      ? segments[underscoreIndex + 1]
+      : undefined;
+  return { postId, commentId };
+};
+
 const CompactUI = () => {
   const [status, setStatus] = useState<string | null>(null);
   const [showWarnBox, setShowWarnBox] = useState(false);
@@ -44,8 +59,25 @@ const CompactUI = () => {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const pathIds = parseRedditPath(window.location.pathname);
+    // Prefer explicit query params (added by menu handlers) over pathname parsing
+    const queryPostId = params.get('postId') ?? undefined;
+    const queryCommentId = params.get('commentId') ?? undefined;
     const initialSource =
-      params.get('source') === 'comment' ? 'comment' : 'post';
+      params.get('source') === 'comment' ||
+      Boolean(queryCommentId) ||
+      Boolean(pathIds.commentId)
+        ? 'comment'
+        : 'post';
+    // Debugging: log parsed IDs
+    console.debug('splash parsed', {
+      pathname: window.location.pathname,
+      search: window.location.search,
+      pathIds,
+      queryPostId,
+      queryCommentId,
+      initialSource,
+    });
     setSource(initialSource);
 
     const loadSummary = async () => {
@@ -53,11 +85,21 @@ const CompactUI = () => {
       setError(null);
 
       try {
-        const response = await fetch(
-          `/api/summary?source=${encodeURIComponent(initialSource)}&language=${encodeURIComponent(
-            language
-          )}`
-        );
+        const queryParts = [
+          `source=${encodeURIComponent(initialSource)}`,
+          `language=${encodeURIComponent(language)}`,
+        ];
+        // Use query params if present, otherwise fall back to parsed pathname ids
+        const finalPostId = queryPostId ?? pathIds.postId;
+        const finalCommentId = queryCommentId ?? pathIds.commentId;
+        if (finalPostId) {
+          queryParts.push(`postId=${encodeURIComponent(finalPostId)}`);
+        }
+        if (finalCommentId) {
+          queryParts.push(`commentId=${encodeURIComponent(finalCommentId)}`);
+        }
+
+        const response = await fetch(`/api/summary?${queryParts.join('&')}`);
         const json = await response.json();
 
         if (!response.ok) {

@@ -8,26 +8,34 @@ import { summarizePost, summarizeComment } from '../core/summarize';
 
 api.get('/summary', async (c) => {
   const sourceParam = c.req.query('source') as string | undefined;
+  const postIdQuery = c.req.query('postId') as string | undefined;
+  const commentIdQuery = c.req.query('commentId') as string | undefined;
   const source =
-    sourceParam === 'comment' || context.commentId ? 'comment' : 'post';
+    sourceParam === 'comment' ||
+    Boolean(commentIdQuery) ||
+    Boolean(context.commentId)
+      ? 'comment'
+      : 'post';
+  const postId = postIdQuery ?? context.postId;
+  const commentId = commentIdQuery ?? context.commentId;
 
   try {
     if (source === 'post') {
-      if (!context.postId) {
+      if (!postId) {
         return c.json<ErrorResponse>(
           { status: 'error', message: 'postId is required for post summary' },
           400
         );
       }
       const data = await summarizePost(
-        context.postId,
+        postId,
         (c.req.query('language') as string) ?? 'English'
       );
       return c.json(data, 200);
     }
 
     if (source === 'comment') {
-      if (!context.commentId) {
+      if (!commentId) {
         return c.json<ErrorResponse>(
           {
             status: 'error',
@@ -37,7 +45,7 @@ api.get('/summary', async (c) => {
         );
       }
       const data = await summarizeComment(
-        context.commentId,
+        commentId,
         (c.req.query('language') as string) ?? 'English'
       );
       return c.json(data, 200);
