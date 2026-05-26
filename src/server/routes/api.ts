@@ -1,74 +1,59 @@
 import { Hono } from 'hono';
 import { context } from '@devvit/web/server';
-import type {
-  SummaryResponse,
-  ModerateRequest,
-  ErrorResponse,
-} from '../../shared/api';
+import type { ModerateRequest, ErrorResponse } from '../../shared/api';
 
 export const api = new Hono();
+
+import { summarizePost, summarizeComment } from '../core/summarize';
 
 api.get('/summary', async (c) => {
   const sourceParam = c.req.query('source') as string | undefined;
   const source =
     sourceParam === 'comment' || context.commentId ? 'comment' : 'post';
 
-  if (source === 'post' && !context.postId) {
+  try {
+    if (source === 'post') {
+      if (!context.postId) {
+        return c.json<ErrorResponse>(
+          { status: 'error', message: 'postId is required for post summary' },
+          400
+        );
+      }
+      const data = await summarizePost(
+        context.postId,
+        (c.req.query('language') as string) ?? 'English'
+      );
+      return c.json(data, 200);
+    }
+
+    if (source === 'comment') {
+      if (!context.commentId) {
+        return c.json<ErrorResponse>(
+          {
+            status: 'error',
+            message: 'commentId is required for comment summary',
+          },
+          400
+        );
+      }
+      const data = await summarizeComment(
+        context.commentId,
+        (c.req.query('language') as string) ?? 'English'
+      );
+      return c.json(data, 200);
+    }
+
     return c.json<ErrorResponse>(
-      {
-        status: 'error',
-        message: 'postId is required for post summary',
-      },
+      { status: 'error', message: 'Unknown source' },
       400
     );
-  }
-
-  if (source === 'comment' && !context.commentId) {
+  } catch (err) {
+    console.error('Error generating summary', err);
     return c.json<ErrorResponse>(
-      {
-        status: 'error',
-        message: 'commentId is required for comment summary',
-      },
-      400
+      { status: 'error', message: 'Failed to generate summary' },
+      500
     );
   }
-
-  const summary: SummaryResponse = {
-    type: 'summary',
-    source,
-    summary:
-      source === 'post'
-        ? 'This is a placeholder summary for a post. It will be replaced with AI-generated analysis once the summary engine is implemented.'
-        : 'This is a placeholder summary for a comment and its replies. It will be replaced with AI-generated analysis once the summary engine is implemented.',
-    language: 'English',
-    hostilityScore: source === 'post' ? 34 : 18,
-    slangScore: source === 'post' ? 18 : 10,
-    slangs: [
-      {
-        term: 'troll',
-        context: 'Used in a comment to describe someone who provokes others.',
-        definition:
-          'A user who posts inflammatory or off-topic messages to provoke responses.',
-      },
-    ],
-    aggressiveComments:
-      source === 'post'
-        ? [
-            {
-              author: 'user123',
-              text: 'This comment is an example of aggressive language directed at another user.',
-              brief: 'Aggressive tone and insult toward the poster.',
-            },
-          ]
-        : [],
-    repliesSummary:
-      source === 'comment'
-        ? 'Replies contain defensive language and one reply that appears aggressive or off-topic.'
-        : undefined,
-    replyCount: source === 'comment' ? 3 : undefined,
-  };
-
-  return c.json<SummaryResponse>(summary, 200);
 });
 
 api.post('/moderate', async (c) => {
