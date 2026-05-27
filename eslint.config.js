@@ -19,7 +19,6 @@ export default tseslint.config(
       },
       parser: tseslint.parser,
       parserOptions: {
-        project: ['./tools/tsconfig.base.json'],
         tsconfigRootDir: import.meta.dirname,
         ecmaFeatures: {
           jsx: true,

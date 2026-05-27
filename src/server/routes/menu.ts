@@ -1,74 +1,170 @@
 import { Hono } from 'hono';
-import type { UiResponse } from '@devvit/web/shared';
+import type { MenuItemRequest, UiResponse } from '@devvit/web/shared';
 import { context, reddit } from '@devvit/web/server';
 import { storeContext } from '../core/context';
 
-const normalizeThingId = (thingId: string) =>
-  thingId.startsWith('t3_') || thingId.startsWith('t1_')
+const APP_HOST = 'https://www.reddit.com';
+const APP_ENTRY_PATH = 'app/modlens-ai';
+
+type UnknownRecord = Record<string, unknown>;
+
+const asRecord = (value: unknown): UnknownRecord | undefined =>
+  value !== null && typeof value === 'object'
+    ? (value as UnknownRecord)
+    : undefined;
+
+const firstString = (...values: Array<unknown>): string | undefined => {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return undefined;
+};
+
+const normalizeThingId = (thingId: string): string =>
+  thingId.startsWith('t3_') ||
+  thingId.startsWith('t1_') ||
+  thingId.startsWith('t5_')
     ? thingId.slice(3)
     : thingId;
 
-const buildPostAppUrl = (
-  subredditName: string,
-  postId: string,
-  sessionId: string
-) => {
-  const normalizedPostId = normalizeThingId(postId);
+const ensurePostId = (postId: string): `t3_${string}` =>
+  (postId.startsWith('t3_') ? postId : `t3_${postId}`) as `t3_${string}`;
 
-  return `https://www.reddit.com/r/${subredditName}/comments/${normalizedPostId}/app/modlens-ai?source=post&postId=${encodeURIComponent(
-    normalizedPostId
-  )}&sessionId=${sessionId}`;
+const ensureCommentId = (commentId: string): `t1_${string}` =>
+  (commentId.startsWith('t1_') ? commentId : `t1_${commentId}`) as `t1_${string}`;
+
+const extractTargetId = (body: UnknownRecord | null): string | undefined => {
+  if (!body) {
+    return undefined;
+  }
+
+  const metadata = asRecord(body.metadata);
+  const payload = asRecord(body.payload);
+  const data = asRecord(body.data);
+  const bodyContext = asRecord(body.context);
+
+  return firstString(
+    body.targetId,
+    body.target_id,
+    metadata?.targetId,
+    metadata?.target_id,
+    payload?.targetId,
+    payload?.target_id,
+    data?.targetId,
+    data?.target_id,
+    bodyContext?.targetId,
+    bodyContext?.target_id
+  );
 };
 
-const buildCommentAppUrl = (
-  subredditName: string,
-  postId: string,
-  commentId: string,
-  sessionId: string
-) => {
+const buildAppUrl = async ({
+  postId,
+  subredditName,
+  source,
+  sessionId,
+  commentId,
+}: {
+  postId: string;
+  subredditName?: string;
+  source: 'post' | 'comment';
+  sessionId: string;
+  commentId?: string;
+}): Promise<string> => {
   const normalizedPostId = normalizeThingId(postId);
-  const normalizedCommentId = normalizeThingId(commentId);
+  const normalizedCommentId = commentId ? normalizeThingId(commentId) : undefined;
 
-  return `https://www.reddit.com/r/${subredditName}/comments/${normalizedPostId}/_/${normalizedCommentId}/app/modlens-ai?source=comment&postId=${encodeURIComponent(
-    normalizedPostId
-  )}&commentId=${encodeURIComponent(normalizedCommentId)}&sessionId=${sessionId}`;
+  let baseUrl: URL | undefined;
+  try {
+    const post = await reddit.getPostById(ensurePostId(normalizedPostId));
+    const permalink = firstString((post as any).permalink);
+    if (permalink) {
+      baseUrl = new URL(permalink, APP_HOST);
+      subredditName = subredditName ?? firstString((post as any).subredditName);
+    }
+  } catch (error) {
+    console.warn('Unable to resolve post permalink for app launch URL', {
+      postId: normalizedPostId,
+      error,
+    });
+  }
+
+  if (!baseUrl) {
+    if (!subredditName) {
+      throw new Error(
+        'Missing subredditName and unable to resolve post permalink'
+      );
+    }
+    baseUrl = new URL(
+      `/r/${subredditName}/comments/${normalizedPostId}/`,
+      APP_HOST
+    );
+  }
+
+  const normalizedPath = baseUrl.pathname.endsWith('/')
+    ? baseUrl.pathname
+    : `${baseUrl.pathname}/`;
+  baseUrl.pathname = `${normalizedPath}${APP_ENTRY_PATH}`;
+  baseUrl.searchParams.set('source', source);
+  baseUrl.searchParams.set('postId', normalizedPostId);
+  if (normalizedCommentId) {
+    baseUrl.searchParams.set('commentId', normalizedCommentId);
+  }
+  baseUrl.searchParams.set('sessionId', sessionId);
+
+  return baseUrl.toString();
 };
 
 export const menu = new Hono();
 
 menu.post('/post-summary', async (c) => {
   try {
-    let subredditName: string | undefined = context.subredditName;
-    let postId: string | undefined = context.postId;
-    const body = (await c.req.json().catch(() => null)) as any;
+    const body = (await c.req.json().catch(() => null)) as UnknownRecord | null;
+    const metadata = asRecord(body?.metadata);
+    const payload = asRecord(body?.payload);
+    const data = asRecord(body?.data);
+    const bodyContext = asRecord(body?.context);
+    const requestTargetId =
+      extractTargetId(body) ?? firstString((body as MenuItemRequest | null)?.targetId);
 
-    if (!subredditName) {
-      subredditName =
-        body?.metadata?.subredditName ??
-        body?.subredditName ??
-        body?.payload?.subredditName ??
-        body?.data?.subredditName ??
-        body?.context?.subredditName;
+    const subredditName: string | undefined =
+      context.subredditName ??
+      firstString(
+        metadata?.subredditName,
+        body?.subredditName,
+        payload?.subredditName,
+        data?.subredditName,
+        bodyContext?.subredditName
+      );
+
+    const targetPostId =
+      requestTargetId &&
+      !requestTargetId.startsWith('t1_') &&
+      !requestTargetId.startsWith('t5_')
+        ? requestTargetId
+        : undefined;
+
+    let postId = firstString(
+      targetPostId,
+      context.postId,
+      body?.postId,
+      body?.thingId,
+      metadata?.postId,
+      metadata?.thingId,
+      payload?.postId,
+      payload?.thingId,
+      data?.postId,
+      data?.thingId,
+      bodyContext?.postId,
+      bodyContext?.thingId
+    );
+
+    if (postId) {
+      postId = normalizeThingId(postId);
     }
 
     if (!postId) {
-      postId =
-        body?.postId ??
-        body?.thingId ??
-        body?.metadata?.postId ??
-        body?.metadata?.thingId ??
-        body?.payload?.postId ??
-        body?.payload?.thingId ??
-        body?.data?.postId ??
-        body?.data?.thingId ??
-        body?.context?.postId ??
-        body?.context?.thingId;
-      if (typeof postId === 'string') {
-        postId = normalizeThingId(postId);
-      }
-    }
-
-    if (!subredditName || !postId) {
       console.error('Post summary context/body missing required fields', {
         context: {
           subredditName: context.subredditName,
@@ -76,15 +172,14 @@ menu.post('/post-summary', async (c) => {
         },
         body,
       });
-      throw new Error('Missing subredditName or postId in context');
+      throw new Error('Missing postId in context');
     }
 
     // Generate session ID and store context BEFORE navigation
     const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const fullPostId = postId.startsWith('t3_') ? postId : `t3_${postId}`;
 
     storeContext(sessionId, {
-      postId: fullPostId,
+      postId: ensurePostId(postId),
       commentId: undefined,
       source: 'post',
       subredditName,
@@ -92,7 +187,12 @@ menu.post('/post-summary', async (c) => {
 
     console.log('Menu stored context for session:', sessionId);
 
-    const navigateTo = buildPostAppUrl(subredditName, postId, sessionId);
+    const navigateTo = await buildAppUrl({
+      postId,
+      subredditName,
+      source: 'post',
+      sessionId,
+    });
     console.log('post-summary navigateTo', navigateTo);
 
     return c.json<UiResponse>(
@@ -115,43 +215,74 @@ menu.post('/post-summary', async (c) => {
 
 menu.post('/comment-summary', async (c) => {
   try {
-    let subredditName: string | undefined = context.subredditName;
-    let postId: string | undefined = context.postId;
-    let commentId: string | undefined = context.commentId;
+    const body = (await c.req.json().catch(() => null)) as UnknownRecord | null;
+    const metadata = asRecord(body?.metadata);
+    const payload = asRecord(body?.payload);
+    const data = asRecord(body?.data);
+    const bodyContext = asRecord(body?.context);
+    const requestTargetId =
+      extractTargetId(body) ?? firstString((body as MenuItemRequest | null)?.targetId);
 
-    const body = (await c.req.json().catch(() => null)) as any;
-    if (!subredditName) {
-      subredditName =
-        body?.metadata?.subredditName ??
-        body?.subredditName ??
-        body?.payload?.subredditName ??
-        body?.data?.subredditName;
-    }
+    let subredditName: string | undefined =
+      context.subredditName ??
+      firstString(
+        metadata?.subredditName,
+        body?.subredditName,
+        payload?.subredditName,
+        data?.subredditName,
+        bodyContext?.subredditName
+      );
 
-    if (!commentId) {
-      commentId =
-        body?.commentId ??
-        body?.comment_id ??
-        body?.thingId ??
-        body?.id ??
-        body?.metadata?.commentId ??
-        body?.metadata?.comment_id ??
-        body?.metadata?.thingId ??
-        body?.payload?.commentId ??
-        body?.payload?.comment_id ??
-        body?.payload?.thingId ??
-        body?.data?.commentId ??
-        body?.data?.thingId ??
-        body?.context?.commentId ??
-        body?.context?.comment_id ??
-        body?.context?.thingId;
-    }
+    const targetCommentId =
+      requestTargetId &&
+      !requestTargetId.startsWith('t3_') &&
+      !requestTargetId.startsWith('t5_')
+        ? requestTargetId
+        : undefined;
 
-    if (typeof commentId === 'string') {
+    let commentId = firstString(
+      targetCommentId,
+      context.commentId,
+      body?.commentId,
+      body?.comment_id,
+      body?.thingId,
+      body?.id,
+      metadata?.commentId,
+      metadata?.comment_id,
+      metadata?.thingId,
+      payload?.commentId,
+      payload?.comment_id,
+      payload?.thingId,
+      data?.commentId,
+      data?.thingId,
+      bodyContext?.commentId,
+      bodyContext?.comment_id,
+      bodyContext?.thingId
+    );
+
+    if (commentId) {
       commentId = normalizeThingId(commentId);
     }
 
-    if (!subredditName || !commentId) {
+    let postId = firstString(
+      context.postId,
+      body?.postId,
+      body?.linkId,
+      metadata?.postId,
+      metadata?.linkId,
+      payload?.postId,
+      payload?.linkId,
+      data?.postId,
+      data?.linkId,
+      bodyContext?.postId,
+      bodyContext?.linkId
+    );
+
+    if (postId) {
+      postId = normalizeThingId(postId);
+    }
+
+    if (!commentId) {
       console.error('Comment summary context/body missing required fields', {
         context: {
           subredditName: context.subredditName,
@@ -160,18 +291,16 @@ menu.post('/comment-summary', async (c) => {
         },
         body,
       });
-      throw new Error('Missing subredditName or commentId in context');
+      throw new Error('Missing commentId in context');
     }
 
-    if (!postId) {
-      const lookupId = commentId!.startsWith('t1_')
-        ? commentId!
-        : `t1_${commentId!}`;
-      const comment = await reddit.getCommentById(lookupId as any);
-      postId = (comment as any).linkId ?? (comment as any).postId;
-      if (typeof postId === 'string' && postId.startsWith('t3_')) {
-        postId = postId.slice(3);
+    if (!postId || !subredditName) {
+      const comment = await reddit.getCommentById(ensureCommentId(commentId));
+      postId = postId ?? firstString((comment as any).linkId, (comment as any).postId);
+      if (postId) {
+        postId = normalizeThingId(postId);
       }
+      subredditName = subredditName ?? firstString((comment as any).subredditName);
     }
 
     if (!postId) {
@@ -180,25 +309,23 @@ menu.post('/comment-summary', async (c) => {
 
     // Generate session ID and store context BEFORE navigation
     const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const fullCommentId = commentId.startsWith('t1_')
-      ? commentId
-      : `t1_${commentId}`;
 
     storeContext(sessionId, {
-      postId: postId.startsWith('t3_') ? postId : `t3_${postId}`,
-      commentId: fullCommentId,
+      postId: ensurePostId(postId),
+      commentId: ensureCommentId(commentId),
       source: 'comment',
       subredditName,
     });
 
     console.log('Menu stored context for session:', sessionId);
 
-    const navigateTo = buildCommentAppUrl(
-      subredditName,
+    const navigateTo = await buildAppUrl({
       postId,
       commentId,
-      sessionId
-    );
+      subredditName,
+      source: 'comment',
+      sessionId,
+    });
     console.log('comment-summary navigateTo', navigateTo);
 
     return c.json<UiResponse>(
