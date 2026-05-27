@@ -3,110 +3,338 @@ import type { UiResponse } from '@devvit/web/shared';
 import { context, reddit } from '@devvit/web/server';
 import { storeContext } from '../core/context';
 
-const normalizeThingId = (thingId: string) =>
-  thingId.startsWith('t3_') || thingId.startsWith('t1_')
-    ? thingId.slice(3)
-    : thingId;
+type Source = 'post' | 'comment';
+type ThingKind = 'post' | 'comment';
 
-const buildPostAppUrl = (
-  subredditName: string,
-  postId: string,
-  sessionId: string
-) => {
-  const normalizedPostId = normalizeThingId(postId);
-
-  return `https://www.reddit.com/r/${subredditName}/comments/${normalizedPostId}/app/modlens-ai?source=post&postId=${encodeURIComponent(
-    normalizedPostId
-  )}&sessionId=${sessionId}`;
+type NormalizedPostId = {
+  bareId: string;
+  fullname: `t3_${string}`;
 };
 
-const buildCommentAppUrl = (
-  subredditName: string,
-  postId: string,
-  commentId: string,
-  sessionId: string
-) => {
-  const normalizedPostId = normalizeThingId(postId);
-  const normalizedCommentId = normalizeThingId(commentId);
-
-  return `https://www.reddit.com/r/${subredditName}/comments/${normalizedPostId}/_/${normalizedCommentId}/app/modlens-ai?source=comment&postId=${encodeURIComponent(
-    normalizedPostId
-  )}&commentId=${encodeURIComponent(normalizedCommentId)}&sessionId=${sessionId}`;
+type NormalizedCommentId = {
+  bareId: string;
+  fullname: `t1_${string}`;
 };
+
+type BodyScope = Record<string, unknown>;
+
+const REDDIT_ID_PATTERN = /^[a-z0-9]+$/i;
+const REDDIT_FULLNAME_PATTERN = /^(t1|t3)_([a-z0-9]+)$/i;
+const rawContext = context as unknown as Record<string, unknown>;
+
+const createSessionId = () =>
+  `session_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
+
+const toAbsoluteRedditUrl = (urlLike: string) => {
+  if (urlLike.startsWith('http://') || urlLike.startsWith('https://')) {
+    return urlLike;
+  }
+
+  if (urlLike.startsWith('/')) {
+    return `https://www.reddit.com${urlLike}`;
+  }
+
+  return `https://www.reddit.com/${urlLike}`;
+};
+
+function normalizeThingIdForKind(
+  value: unknown,
+  kind: 'post'
+): NormalizedPostId | undefined;
+function normalizeThingIdForKind(
+  value: unknown,
+  kind: 'comment'
+): NormalizedCommentId | undefined;
+function normalizeThingIdForKind(
+  value: unknown,
+  kind: ThingKind
+): NormalizedPostId | NormalizedCommentId | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const fullnameMatch = trimmed.match(REDDIT_FULLNAME_PATTERN);
+  if (fullnameMatch) {
+    const prefix = fullnameMatch[1]?.toLowerCase();
+    const bareId = fullnameMatch[2]?.toLowerCase();
+
+    if (!bareId) {
+      return undefined;
+    }
+
+    if (kind === 'post' && prefix !== 't3') {
+      return undefined;
+    }
+
+    if (kind === 'comment' && prefix !== 't1') {
+      return undefined;
+    }
+
+    if (kind === 'post') {
+      return {
+        bareId,
+        fullname: `t3_${bareId}` as `t3_${string}`,
+      };
+    }
+
+    return {
+      bareId,
+      fullname: `t1_${bareId}` as `t1_${string}`,
+    };
+  }
+
+  if (!REDDIT_ID_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+
+  const bareId = trimmed.toLowerCase();
+
+  if (kind === 'post') {
+    return {
+      bareId,
+      fullname: `t3_${bareId}` as `t3_${string}`,
+    };
+  }
+
+  return {
+    bareId,
+    fullname: `t1_${bareId}` as `t1_${string}`,
+  };
+}
+
+const getBodyScopes = (body: unknown): BodyScope[] => {
+  if (!body || typeof body !== 'object') {
+    return [];
+  }
+
+  const root = body as BodyScope;
+  const scopes: BodyScope[] = [root];
+
+  for (const key of ['metadata', 'payload', 'data', 'context']) {
+    const nested = root[key];
+    if (nested && typeof nested === 'object') {
+      scopes.push(nested as BodyScope);
+    }
+  }
+
+  return scopes;
+};
+
+const getSubredditFromScopes = (scopes: BodyScope[]): string | undefined => {
+  for (const scope of scopes) {
+    const subredditName = scope.subredditName;
+    if (typeof subredditName === 'string' && subredditName.trim()) {
+      return subredditName.trim();
+    }
+  }
+
+  return undefined;
+};
+
+function getFirstMatchingId(
+  scopes: BodyScope[],
+  keys: readonly string[],
+  kind: 'post'
+): NormalizedPostId | undefined;
+function getFirstMatchingId(
+  scopes: BodyScope[],
+  keys: readonly string[],
+  kind: 'comment'
+): NormalizedCommentId | undefined;
+function getFirstMatchingId(
+  scopes: BodyScope[],
+  keys: readonly string[],
+  kind: ThingKind
+): NormalizedPostId | NormalizedCommentId | undefined {
+  for (const key of keys) {
+    for (const scope of scopes) {
+      const normalized =
+        kind === 'post'
+          ? normalizeThingIdForKind(scope[key], 'post')
+          : normalizeThingIdForKind(scope[key], 'comment');
+
+      if (normalized) {
+        return normalized;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+const getLaunchPostUrl = (post: unknown): string => {
+  const maybePost = post as { url?: unknown; permalink?: unknown };
+
+  if (typeof maybePost.url === 'string' && maybePost.url.trim()) {
+    return toAbsoluteRedditUrl(maybePost.url);
+  }
+
+  if (typeof maybePost.permalink === 'string' && maybePost.permalink.trim()) {
+    return toAbsoluteRedditUrl(maybePost.permalink);
+  }
+
+  throw new Error('Could not determine the launch post URL.');
+};
+
+const buildLaunchUrl = (
+  post: unknown,
+  launchContext: {
+    source: Source;
+    postId: string;
+    commentId?: string;
+    sessionId: string;
+  }
+) => {
+  const launchUrl = new URL(getLaunchPostUrl(post));
+  launchUrl.searchParams.set('source', launchContext.source);
+  launchUrl.searchParams.set('postId', launchContext.postId);
+
+  if (launchContext.commentId) {
+    launchUrl.searchParams.set('commentId', launchContext.commentId);
+  }
+
+  launchUrl.searchParams.set('sessionId', launchContext.sessionId);
+  return launchUrl.toString();
+};
+
+const createLaunchPost = async (
+  subredditName: string,
+  source: Source,
+  launchContext: {
+    postId: NormalizedPostId;
+    commentId?: NormalizedCommentId;
+    sessionId: string;
+  }
+) => {
+  return reddit.submitCustomPost({
+    subredditName,
+    title:
+      source === 'post' ? 'ModLensAI post summary' : 'ModLensAI comment review',
+    entry: 'default',
+    postData: {
+      source,
+      postId: launchContext.postId.fullname,
+      sessionId: launchContext.sessionId,
+      ...(launchContext.commentId
+        ? { commentId: launchContext.commentId.fullname }
+        : {}),
+    },
+  });
+};
+
+const deriveParentPostId = async (
+  commentId: NormalizedCommentId
+): Promise<NormalizedPostId | undefined> => {
+  const comment = (await reddit.getCommentById(commentId.fullname)) as unknown as
+    | Record<string, unknown>
+    | undefined;
+
+  if (!comment) {
+    return undefined;
+  }
+
+  const nestedPost = comment.post as { id?: unknown } | undefined;
+  const candidates: Array<unknown> = [
+    comment.postId,
+    comment.linkId,
+    comment.parentId,
+    nestedPost?.id,
+  ];
+
+  for (const candidate of candidates) {
+    const normalized = normalizeThingIdForKind(candidate, 'post');
+    if (normalized) {
+      return normalized;
+    }
+  }
+
+  return undefined;
+};
+
+const asUserMessage = (error: unknown, fallback: string) =>
+  error instanceof Error && error.message ? error.message : fallback;
 
 export const menu = new Hono();
 
 menu.post('/post-summary', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as unknown;
+  const scopes = getBodyScopes(body);
+
   try {
-    let subredditName: string | undefined = context.subredditName;
-    let postId: string | undefined = context.postId;
-    const body = (await c.req.json().catch(() => null)) as any;
+    const subredditName =
+      (typeof context.subredditName === 'string' && context.subredditName) ||
+      getSubredditFromScopes(scopes);
+
+    const postId =
+      normalizeThingIdForKind(context.postId, 'post') ??
+      normalizeThingIdForKind(rawContext.targetId, 'post') ??
+      getFirstMatchingId(
+        scopes,
+        ['postId', 'thingId', 'targetId', 'id'],
+        'post'
+      );
 
     if (!subredditName) {
-      subredditName =
-        body?.metadata?.subredditName ??
-        body?.subredditName ??
-        body?.payload?.subredditName ??
-        body?.data?.subredditName ??
-        body?.context?.subredditName;
+      throw new Error(
+        'Unable to open ModLensAI for this post because the subreddit was not provided.'
+      );
     }
 
     if (!postId) {
-      postId =
-        body?.postId ??
-        body?.thingId ??
-        body?.metadata?.postId ??
-        body?.metadata?.thingId ??
-        body?.payload?.postId ??
-        body?.payload?.thingId ??
-        body?.data?.postId ??
-        body?.data?.thingId ??
-        body?.context?.postId ??
-        body?.context?.thingId;
-      if (typeof postId === 'string') {
-        postId = normalizeThingId(postId);
-      }
+      throw new Error(
+        'Unable to open ModLensAI for this post because a valid post ID was not provided.'
+      );
     }
 
-    if (!subredditName || !postId) {
-      console.error('Post summary context/body missing required fields', {
-        context: {
-          subredditName: context.subredditName,
-          postId: context.postId,
-        },
-        body,
-      });
-      throw new Error('Missing subredditName or postId in context');
-    }
+    const sessionId = createSessionId();
 
-    // Generate session ID and store context BEFORE navigation
-    const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const fullPostId = postId.startsWith('t3_') ? postId : `t3_${postId}`;
+    const launchPost = await createLaunchPost(subredditName, 'post', {
+      postId,
+      sessionId,
+    });
 
     storeContext(sessionId, {
-      postId: fullPostId,
+      postId: postId.fullname,
       commentId: undefined,
       source: 'post',
       subredditName,
     });
 
-    console.log('Menu stored context for session:', sessionId);
-
-    const navigateTo = buildPostAppUrl(subredditName, postId, sessionId);
-    console.log('post-summary navigateTo', navigateTo);
+    const navigateTo = buildLaunchUrl(launchPost, {
+      source: 'post',
+      postId: postId.bareId,
+      sessionId,
+    });
 
     return c.json<UiResponse>(
       {
         navigateTo,
-        showToast: `ModLensAI: Analyzing post...`,
+        showToast: 'ModLensAI: Analyzing post...',
       },
       200
     );
   } catch (error) {
-    console.error(`Error in post-summary handler: ${error}`);
+    console.error('Error in post-summary handler', {
+      error,
+      context: {
+        subredditName: context.subredditName,
+        postId: context.postId,
+        targetId: rawContext.targetId,
+      },
+      body,
+    });
+
     return c.json<UiResponse>(
       {
-        showToast: 'Failed to open ModLensAI. Please try again.',
+        showToast: asUserMessage(
+          error,
+          'Unable to open ModLensAI for this post. Please try again.'
+        ),
       },
       400
     );
@@ -114,105 +342,96 @@ menu.post('/post-summary', async (c) => {
 });
 
 menu.post('/comment-summary', async (c) => {
-  try {
-    let subredditName: string | undefined = context.subredditName;
-    let postId: string | undefined = context.postId;
-    let commentId: string | undefined = context.commentId;
+  const body = (await c.req.json().catch(() => null)) as unknown;
+  const scopes = getBodyScopes(body);
 
-    const body = (await c.req.json().catch(() => null)) as any;
+  try {
+    const subredditName =
+      (typeof context.subredditName === 'string' && context.subredditName) ||
+      getSubredditFromScopes(scopes);
+
+    const commentId =
+      normalizeThingIdForKind(context.commentId, 'comment') ??
+      normalizeThingIdForKind(rawContext.targetId, 'comment') ??
+      getFirstMatchingId(
+        scopes,
+        ['commentId', 'comment_id', 'targetId', 'thingId', 'id'],
+        'comment'
+      );
+
     if (!subredditName) {
-      subredditName =
-        body?.metadata?.subredditName ??
-        body?.subredditName ??
-        body?.payload?.subredditName ??
-        body?.data?.subredditName;
+      throw new Error(
+        'Unable to open ModLensAI for this comment because the subreddit was not provided.'
+      );
     }
 
     if (!commentId) {
-      commentId =
-        body?.commentId ??
-        body?.comment_id ??
-        body?.thingId ??
-        body?.id ??
-        body?.metadata?.commentId ??
-        body?.metadata?.comment_id ??
-        body?.metadata?.thingId ??
-        body?.payload?.commentId ??
-        body?.payload?.comment_id ??
-        body?.payload?.thingId ??
-        body?.data?.commentId ??
-        body?.data?.thingId ??
-        body?.context?.commentId ??
-        body?.context?.comment_id ??
-        body?.context?.thingId;
+      throw new Error(
+        'Unable to open ModLensAI for this comment because a valid comment ID was not provided.'
+      );
     }
 
-    if (typeof commentId === 'string') {
-      commentId = normalizeThingId(commentId);
-    }
+    let postId =
+      normalizeThingIdForKind(context.postId, 'post') ??
+      getFirstMatchingId(scopes, ['postId', 'post_id', 'targetId'], 'post');
 
-    if (!subredditName || !commentId) {
-      console.error('Comment summary context/body missing required fields', {
-        context: {
-          subredditName: context.subredditName,
-          postId: context.postId,
-          commentId: context.commentId,
-        },
-        body,
-      });
-      throw new Error('Missing subredditName or commentId in context');
+    if (!postId) {
+      postId = await deriveParentPostId(commentId);
     }
 
     if (!postId) {
-      const lookupId = commentId!.startsWith('t1_')
-        ? commentId!
-        : `t1_${commentId!}`;
-      const comment = await reddit.getCommentById(lookupId as any);
-      postId = (comment as any).linkId ?? (comment as any).postId;
-      if (typeof postId === 'string' && postId.startsWith('t3_')) {
-        postId = postId.slice(3);
-      }
+      throw new Error(
+        'Unable to open ModLensAI for this comment because the parent post could not be determined.'
+      );
     }
 
-    if (!postId) {
-      throw new Error('Unable to determine parent postId for comment');
-    }
+    const sessionId = createSessionId();
 
-    // Generate session ID and store context BEFORE navigation
-    const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const fullCommentId = commentId.startsWith('t1_')
-      ? commentId
-      : `t1_${commentId}`;
+    const launchPost = await createLaunchPost(subredditName, 'comment', {
+      postId,
+      commentId,
+      sessionId,
+    });
 
     storeContext(sessionId, {
-      postId: postId.startsWith('t3_') ? postId : `t3_${postId}`,
-      commentId: fullCommentId,
+      postId: postId.fullname,
+      commentId: commentId.fullname,
       source: 'comment',
       subredditName,
     });
 
-    console.log('Menu stored context for session:', sessionId);
-
-    const navigateTo = buildCommentAppUrl(
-      subredditName,
-      postId,
-      commentId,
-      sessionId
-    );
-    console.log('comment-summary navigateTo', navigateTo);
+    const navigateTo = buildLaunchUrl(launchPost, {
+      source: 'comment',
+      postId: postId.bareId,
+      commentId: commentId.bareId,
+      sessionId,
+    });
 
     return c.json<UiResponse>(
       {
         navigateTo,
-        showToast: `ModLensAI: Analyzing comment thread...`,
+        showToast: 'ModLensAI: Analyzing comment thread...',
       },
       200
     );
   } catch (error) {
-    console.error(`Error in comment-summary handler: ${error}`);
+    console.error('Error in comment-summary handler', {
+      error,
+      context: {
+        subredditName: context.subredditName,
+        postId: context.postId,
+        commentId: context.commentId,
+        targetId: rawContext.targetId,
+      },
+      body,
+    });
+
     return c.json<UiResponse>(
       {
-        showToast: 'Failed to open ModLensAI. Please try again.',
+        showToast: asUserMessage(
+          error,
+          'Unable to open ModLensAI for this comment. Please try again.'
+        ),
       },
       400
     );

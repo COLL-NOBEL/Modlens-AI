@@ -15,6 +15,9 @@ import { batchModerationService } from '../core/batchModerate';
 
 export const api = new Hono();
 
+const REDDIT_ID_PATTERN = /^[a-z0-9]+$/i;
+const REDDIT_FULLNAME_PATTERN = /^(t1|t3)_([a-z0-9]+)$/i;
+
 function getSessionId(c: any): string {
   const querySessionId = c.req.query('sessionId');
   if (querySessionId) {
@@ -27,40 +30,86 @@ function getSessionId(c: any): string {
   return `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 }
 
+const normalizeThingId = (
+  value: string | undefined,
+  expectedPrefix: 't1' | 't3'
+) => {
+  if (!value) {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const fullnameMatch = trimmed.match(REDDIT_FULLNAME_PATTERN);
+  if (fullnameMatch) {
+    const prefix = fullnameMatch[1]?.toLowerCase();
+    const bareId = fullnameMatch[2]?.toLowerCase();
+
+    if (!bareId || prefix !== expectedPrefix) {
+      return undefined;
+    }
+
+    return bareId;
+  }
+
+  if (!REDDIT_ID_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+
+  return trimmed.toLowerCase();
+};
+
+const toThingFullname = (bareId: string, prefix: 't1' | 't3') =>
+  `${prefix}_${bareId}` as `t1_${string}` | `t3_${string}`;
+
 api.get('/summary', async (c) => {
   const sourceParam = c.req.query('source') as string | undefined;
   const postIdQuery = c.req.query('postId') as string | undefined;
   const commentIdQuery = c.req.query('commentId') as string | undefined;
   const sessionId = getSessionId(c);
 
+  const requestedSource =
+    sourceParam === 'comment' || sourceParam === 'post' ? sourceParam : undefined;
+
   const source =
-    sourceParam === 'comment' ||
-    Boolean(commentIdQuery) ||
-    Boolean(context.commentId)
-      ? 'comment'
-      : 'post';
+    requestedSource ??
+    (commentIdQuery || (context.commentId && !postIdQuery) ? 'comment' : 'post');
 
-  const postId = postIdQuery || context.postId;
-  const commentId = commentIdQuery || context.commentId;
+  const normalizedPostId = normalizeThingId(postIdQuery ?? context.postId, 't3');
+  const normalizedCommentId = normalizeThingId(
+    commentIdQuery ?? context.commentId,
+    't1'
+  );
 
-  // Store context with the session ID
-  if (sessionId) {
-    storeContext(sessionId, {
-      postId,
-      commentId,
-      source,
-      subredditName: context.subredditName,
-    });
-  }
+  const postId = normalizedPostId
+    ? (toThingFullname(normalizedPostId, 't3') as `t3_${string}`)
+    : undefined;
+  const commentId = normalizedCommentId
+    ? (toThingFullname(normalizedCommentId, 't1') as `t1_${string}`)
+    : undefined;
 
   try {
     if (source === 'post') {
       if (!postId) {
         return c.json<ErrorResponse>(
-          { status: 'error', message: 'postId is required for post summary' },
+          {
+            status: 'error',
+            message: 'A valid postId is required for post summary.',
+          },
           400
         );
       }
+
+      storeContext(sessionId, {
+        postId,
+        commentId: undefined,
+        source: 'post',
+        subredditName: context.subredditName,
+      });
+
       const data = await summarizePost(
         postId,
         (c.req.query('language') as string) ?? 'English',
@@ -81,7 +130,8 @@ api.get('/summary', async (c) => {
         {
           ...data,
           sessionId,
-          postId: postId,
+          postId,
+          commentId: undefined,
           source: 'post',
         },
         200
@@ -93,11 +143,19 @@ api.get('/summary', async (c) => {
         return c.json<ErrorResponse>(
           {
             status: 'error',
-            message: 'commentId is required for comment summary',
+            message: 'A valid commentId is required for comment summary.',
           },
           400
         );
       }
+
+      storeContext(sessionId, {
+        postId,
+        commentId,
+        source: 'comment',
+        subredditName: context.subredditName,
+      });
+
       const data = await summarizeComment(
         commentId,
         (c.req.query('language') as string) ?? 'English',
@@ -118,8 +176,8 @@ api.get('/summary', async (c) => {
         {
           ...data,
           sessionId,
-          postId: postId,
-          commentId: commentId,
+          postId,
+          commentId,
           source: 'comment',
         },
         200
