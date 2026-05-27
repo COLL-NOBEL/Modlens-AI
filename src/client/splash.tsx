@@ -20,6 +20,8 @@ type AggressiveComment = {
   brief: string;
 };
 
+type ModerationAction = 'approve' | 'remove_warn' | 'remove_silent';
+
 type SummaryData = {
   type: 'summary';
   source: 'post' | 'comment';
@@ -34,6 +36,16 @@ type SummaryData = {
   sessionId?: string;
   postId?: string;
   commentId?: string;
+  isActionLocked?: boolean;
+  lockedAction?: ModerationAction;
+  lockedAt?: string;
+};
+
+type ModerateApiResponse = {
+  status: 'ok' | 'error';
+  message?: string;
+  code?: 'already_moderated' | 'warning_delivery_failed' | string;
+  lockedAction?: ModerationAction;
 };
 
 type AnalysisStep = {
@@ -220,6 +232,19 @@ const getInitialParams = (): InitialParams => {
   };
 };
 
+const formatActionLabel = (action?: ModerationAction | null) => {
+  switch (action) {
+    case 'approve':
+      return 'approve';
+    case 'remove_silent':
+      return 'delete silently';
+    case 'remove_warn':
+      return 'delete and warn';
+    default:
+      return 'moderate';
+  }
+};
+
 const CompactUI = () => {
   // Get initial params once
   const initialParams = useMemo(() => getInitialParams(), []);
@@ -248,6 +273,14 @@ const CompactUI = () => {
     { label: 'Detecting slang terms...', status: 'pending' },
     { label: 'Checking hostility...', status: 'pending' },
   ]);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+  const [actionLock, setActionLock] = useState<{
+    isLocked: boolean;
+    lockedAction: ModerationAction | null;
+  }>({
+    isLocked: false,
+    lockedAction: null,
+  });
 
   const { breakpoint } = useResponsive();
 
@@ -337,7 +370,22 @@ const CompactUI = () => {
           setSource(summary.source);
         }
 
-        showToast('Analysis complete!', 'success');
+        const isLocked = Boolean(summary.isActionLocked);
+        setActionLock({
+          isLocked,
+          lockedAction: summary.lockedAction ?? null,
+        });
+
+        if (isLocked) {
+          setShowWarnBox(false);
+          setStatus(
+            `This item already has a moderation action (${formatActionLabel(summary.lockedAction)}).`
+          );
+          showToast('Item already moderated; additional actions are disabled.', 'warning');
+        } else {
+          setStatus(null);
+          showToast('Analysis complete!', 'success');
+        }
       } catch (err) {
         const errorMessage =
           err instanceof Error ? err.message : 'Unknown error';
@@ -356,11 +404,21 @@ const CompactUI = () => {
     void loadSummary();
   }, [initialParams, language]);
 
-  const sendAction = async (
-    action: 'approve' | 'remove_warn' | 'remove_silent',
-    message?: string
-  ) => {
+  const sendAction = async (action: ModerationAction, message?: string) => {
+    if (actionLock.isLocked) {
+      const lockMessage = `A moderation action was already applied (${formatActionLabel(actionLock.lockedAction)}).`;
+      setStatus(lockMessage);
+      showToast(lockMessage, 'warning');
+      return;
+    }
+
+    if (isSubmittingAction) {
+      return;
+    }
+
+    setIsSubmittingAction(true);
     setStatus('Applying action...');
+
     try {
       const urlParams = new URLSearchParams(window.location.search);
       const moderationContext = resolveModerationPayloadContext(
@@ -387,23 +445,46 @@ const CompactUI = () => {
         }),
       });
 
-      const json = await response.json();
+      const json = (await response.json()) as ModerateApiResponse;
+
       if (response.ok) {
-        setStatus(json.message ?? 'Action completed');
-        showToast(json.message ?? 'Action completed', 'success');
+        const successMessage = json.message ?? 'Action completed';
+        setStatus(successMessage);
+        showToast(successMessage, 'success');
+        setActionLock({ isLocked: true, lockedAction: action });
+        setShowWarnBox(false);
       } else {
-        setStatus(json.message ?? 'Action failed');
-        showToast(json.message ?? 'Action failed', 'error');
+        const failureMessage = json.message ?? 'Action failed';
+        setStatus(failureMessage);
+        showToast(failureMessage, 'error');
+
+        if (
+          json.code === 'already_moderated' ||
+          json.code === 'warning_delivery_failed'
+        ) {
+          setActionLock({
+            isLocked: true,
+            lockedAction:
+              json.lockedAction ??
+              (json.code === 'warning_delivery_failed' ? 'remove_warn' : null),
+          });
+          setShowWarnBox(false);
+        }
       }
     } catch {
       setStatus('Network error');
       showToast('Network error occurred', 'error');
+    } finally {
+      setIsSubmittingAction(false);
+      setTimeout(() => setStatus(null), 2500);
     }
-
-    setTimeout(() => setStatus(null), 2500);
   };
 
   const autoGenerate = async () => {
+    if (actionLock.isLocked || isSubmittingAction) {
+      return;
+    }
+
     try {
       setStatus('Generating AI warning...');
       const urlParams = new URLSearchParams(window.location.search);
@@ -481,6 +562,11 @@ const CompactUI = () => {
 
   const isMobile = breakpoint === 'mobile';
   const isTablet = breakpoint === 'tablet';
+  const moderationControlsDisabled =
+    actionLock.isLocked || isSubmittingAction;
+  const actionLockStatusMessage = actionLock.isLocked
+    ? `One-action guard active: already moderated via ${formatActionLabel(actionLock.lockedAction)}.`
+    : null;
 
   return (
     <>
@@ -787,6 +873,7 @@ const CompactUI = () => {
             }}
           >
             <button
+              disabled={moderationControlsDisabled}
               onClick={() => {
                 void sendAction('approve');
               }}
@@ -799,21 +886,31 @@ const CompactUI = () => {
                 color: '#cbd5e1',
                 fontWeight: 700,
                 border: '1px solid #2563eb',
-                cursor: 'pointer',
+                cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                opacity: moderationControlsDisabled ? 0.6 : 1,
                 transition: 'all 0.2s ease',
                 fontSize: isMobile ? 12 : 14,
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.background = '#1a2332';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#1a2332';
+                }
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.background = '#0f1724';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#0f1724';
+                }
               }}
             >
               Approve
             </button>
             <button
-              onClick={() => setShowWarnBox(true)}
+              disabled={moderationControlsDisabled}
+              onClick={() => {
+                if (!moderationControlsDisabled) {
+                  setShowWarnBox(true);
+                }
+              }}
               style={{
                 flex: 1,
                 minWidth: isMobile ? '100%' : 120,
@@ -823,21 +920,31 @@ const CompactUI = () => {
                 color: '#f8e6b9',
                 fontWeight: 700,
                 border: '1px solid #d97706',
-                cursor: 'pointer',
+                cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                opacity: moderationControlsDisabled ? 0.6 : 1,
                 transition: 'all 0.2s ease',
                 fontSize: isMobile ? 12 : 14,
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.background = '#2d3748';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#2d3748';
+                }
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.background = '#1f2937';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#1f2937';
+                }
               }}
             >
               {source === 'post' ? 'Delete & warn' : 'Remove & warn'}
             </button>
             <button
+              disabled={moderationControlsDisabled}
               onClick={() => {
+                if (moderationControlsDisabled) {
+                  return;
+                }
+
                 if (
                   confirm(
                     source === 'post' ? 'Delete silently?' : 'Remove silently?'
@@ -855,23 +962,44 @@ const CompactUI = () => {
                 color: '#cbd5e1',
                 fontWeight: 700,
                 border: '1px solid #475569',
-                cursor: 'pointer',
+                cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                opacity: moderationControlsDisabled ? 0.6 : 1,
                 transition: 'all 0.2s ease',
                 fontSize: isMobile ? 12 : 14,
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.background = '#162032';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#162032';
+                }
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.background = '#0b1220';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#0b1220';
+                }
               }}
             >
               {source === 'post' ? 'Delete silently' : 'Remove silently'}
             </button>
           </div>
 
+          {actionLockStatusMessage && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: '10px 12px',
+                borderRadius: 10,
+                border: '1px solid #3f3f46',
+                background: '#0b1220',
+                color: '#cbd5e1',
+                fontSize: isMobile ? 12 : 13,
+              }}
+            >
+              {actionLockStatusMessage}
+            </div>
+          )}
+
           {/* Warning Box */}
-          {showWarnBox && (
+          {showWarnBox && !actionLock.isLocked && (
             <div
               style={{
                 marginTop: 16,
@@ -900,12 +1028,14 @@ const CompactUI = () => {
                   Warning message
                 </span>
                 <button
+                  disabled={isSubmittingAction}
                   onClick={() => setShowWarnBox(false)}
                   style={{
                     border: 'none',
                     background: 'transparent',
                     color: '#94a3b8',
-                    cursor: 'pointer',
+                    cursor: isSubmittingAction ? 'not-allowed' : 'pointer',
+                    opacity: isSubmittingAction ? 0.6 : 1,
                     fontSize: isMobile ? 14 : 16,
                   }}
                 >
@@ -913,6 +1043,7 @@ const CompactUI = () => {
                 </button>
               </div>
               <textarea
+                disabled={isSubmittingAction}
                 value={warningText}
                 onChange={(e) => setWarningText(e.target.value)}
                 style={{
@@ -925,6 +1056,7 @@ const CompactUI = () => {
                   border: '1px solid #10203a',
                   resize: 'vertical',
                   fontSize: isMobile ? 12 : 14,
+                  opacity: isSubmittingAction ? 0.6 : 1,
                   boxSizing: 'border-box',
                 }}
               />
@@ -937,6 +1069,7 @@ const CompactUI = () => {
                 }}
               >
                 <button
+                  disabled={moderationControlsDisabled}
                   onClick={() => {
                     void autoGenerate();
                   }}
@@ -949,21 +1082,31 @@ const CompactUI = () => {
                     color: '#cbd5e1',
                     fontWeight: 700,
                     border: '1px solid #0ea5a0',
-                    cursor: 'pointer',
+                    cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                    opacity: moderationControlsDisabled ? 0.6 : 1,
                     transition: 'all 0.2s ease',
                     fontSize: isMobile ? 12 : 14,
                   }}
                   onMouseEnter={(e) => {
-                    e.currentTarget.style.background = '#1a2332';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#1a2332';
+                    }
                   }}
                   onMouseLeave={(e) => {
-                    e.currentTarget.style.background = '#0f1724';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#0f1724';
+                    }
                   }}
                 >
                   Auto-generate
                 </button>
                 <button
+                  disabled={moderationControlsDisabled}
                   onClick={() => {
+                    if (moderationControlsDisabled) {
+                      return;
+                    }
+
                     void sendAction('remove_warn', warningText);
                     setShowWarnBox(false);
                     setWarningText('');
@@ -977,15 +1120,20 @@ const CompactUI = () => {
                     color: '#f8e6b9',
                     fontWeight: 700,
                     border: '1px solid #d97706',
-                    cursor: 'pointer',
+                    cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                    opacity: moderationControlsDisabled ? 0.6 : 1,
                     transition: 'all 0.2s ease',
                     fontSize: isMobile ? 12 : 14,
                   }}
                   onMouseEnter={(e) => {
-                    e.currentTarget.style.background = '#2d3748';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#2d3748';
+                    }
                   }}
                   onMouseLeave={(e) => {
-                    e.currentTarget.style.background = '#1f2937';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#1f2937';
+                    }
                   }}
                 >
                   Send & {source === 'post' ? 'delete' : 'remove'}

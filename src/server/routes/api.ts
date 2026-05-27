@@ -2,12 +2,10 @@ import { Hono } from 'hono';
 import { context } from '@devvit/web/server';
 import type { ModerateRequest, ErrorResponse } from '../../shared/api';
 import { summarizePost, summarizeComment } from '../core/summarize';
-import {
-  approveContent,
-  removeContent,
-  getContentAuthor,
-} from '../core/moderate';
-import { createWarningMessage, sendWarningToUser } from '../core/warnings';
+import { getContentAuthor } from '../core/moderate';
+import { createWarningMessage } from '../core/warnings';
+import { executeModerationAction } from '../core/executeModerationAction';
+import { getModerationLockState } from '../core/actionLock';
 import { storeContext, getContext, clearContext } from '../core/context';
 import { analyticsService } from '../core/analytics';
 import { cacheService } from '../core/cache';
@@ -116,6 +114,13 @@ api.get('/summary', async (c) => {
         context.subredditName
       );
 
+      const lockState = getModerationLockState({
+        source: 'post',
+        postId,
+        commentId: undefined,
+        subredditName: context.subredditName,
+      });
+
       analyticsService.trackSummary({
         source: 'post',
         hostilityScore: data.hostilityScore,
@@ -125,10 +130,10 @@ api.get('/summary', async (c) => {
         slangs: data.slangs,
       });
 
-      // Return sessionId and context info in response
       return c.json(
         {
           ...data,
+          ...lockState,
           sessionId,
           postId,
           commentId: undefined,
@@ -162,6 +167,13 @@ api.get('/summary', async (c) => {
         context.subredditName
       );
 
+      const lockState = getModerationLockState({
+        source: 'comment',
+        postId,
+        commentId,
+        subredditName: context.subredditName,
+      });
+
       analyticsService.trackSummary({
         source: 'comment',
         hostilityScore: data.hostilityScore,
@@ -171,10 +183,10 @@ api.get('/summary', async (c) => {
         slangs: data.slangs,
       });
 
-      // Return sessionId and context info in response
       return c.json(
         {
           ...data,
+          ...lockState,
           sessionId,
           postId,
           commentId,
@@ -204,31 +216,39 @@ api.post('/moderate', async (c) => {
       postId?: string;
       commentId?: string;
       source?: 'post' | 'comment';
+      action?: unknown;
     };
 
     const sessionId = body.sessionId || getSessionId(c);
 
-    // Try to get context from memory first
     let modContext = getContext(sessionId);
 
-    // If not found in memory, build from request body
     if (!modContext && (body.postId || body.commentId)) {
+      const normalizedPostId = normalizeThingId(body.postId, 't3');
+      const normalizedCommentId = normalizeThingId(body.commentId, 't1');
+
+      const resolvedSource: 'post' | 'comment' =
+        body.source === 'comment' ||
+        (body.source !== 'post' && Boolean(normalizedCommentId))
+          ? 'comment'
+          : 'post';
+
       modContext = {
-        postId: body.postId,
-        commentId: body.commentId,
-        source: body.source || 'post',
+        postId: normalizedPostId
+          ? (toThingFullname(normalizedPostId, 't3') as `t3_${string}`)
+          : undefined,
+        commentId:
+          resolvedSource === 'comment' && normalizedCommentId
+            ? (toThingFullname(normalizedCommentId, 't1') as `t1_${string}`)
+            : undefined,
+        source: resolvedSource,
         subredditName: context.subredditName,
       };
+
       console.log('Built moderation context from request body');
     }
 
     if (!modContext) {
-      console.error(
-        'No moderation context found. Session:',
-        sessionId,
-        'Body:',
-        body
-      );
       return c.json<ErrorResponse>(
         {
           status: 'error',
@@ -238,80 +258,45 @@ api.post('/moderate', async (c) => {
       );
     }
 
-    console.log('Moderation request:', {
-      sessionId,
-      action: body.action,
-      context: modContext,
-    });
+    const actionCandidate = body.action;
+    const action =
+      actionCandidate === 'approve' ||
+      actionCandidate === 'remove_warn' ||
+      actionCandidate === 'remove_silent'
+        ? actionCandidate
+        : undefined;
 
-    switch (body.action) {
-      case 'approve': {
-        const result = await approveContent(modContext);
-        if (result.status === 'ok') {
-          analyticsService.trackModeration('approve');
-        }
-        clearContext(sessionId);
-        return c.json(result, result.status === 'ok' ? 200 : 400);
-      }
-
-      case 'remove_warn': {
-        const removeResult = await removeContent(modContext);
-
-        if (removeResult.status === 'error') {
-          return c.json(removeResult, 400);
-        }
-
-        analyticsService.trackModeration('remove_warn');
-
-        const authorName = await getContentAuthor(modContext);
-
-        if (authorName && body.message) {
-          const sent = await sendWarningToUser(
-            authorName,
-            body.message,
-            modContext.subredditName || 'this subreddit'
-          );
-
-          clearContext(sessionId);
-          return c.json(
-            {
-              status: 'ok',
-              message: sent
-                ? `${modContext.source === 'post' ? 'Post' : 'Comment'} removed and warning sent to u/${authorName}`
-                : `${modContext.source === 'post' ? 'Post' : 'Comment'} removed. Warning logged (messaging coming soon).`,
-            },
-            200
-          );
-        }
-
-        clearContext(sessionId);
-        return c.json(
-          {
-            status: 'ok',
-            message: `${modContext.source === 'post' ? 'Post' : 'Comment'} removed successfully.`,
-          },
-          200
-        );
-      }
-
-      case 'remove_silent': {
-        const result = await removeContent(modContext);
-        if (result.status === 'ok') {
-          analyticsService.trackModeration('remove_silent');
-        }
-        clearContext(sessionId);
-        return c.json(result, result.status === 'ok' ? 200 : 400);
-      }
-
-      default:
-        return c.json<ErrorResponse>(
-          {
-            status: 'error',
-            message: `Unknown action: ${(body as any).action}`,
-          },
-          400
-        );
+    if (!action) {
+      return c.json(
+        {
+          status: 'error',
+          code: 'unknown_action',
+          message: `Unknown action: ${String(actionCandidate)}`,
+        },
+        400
+      );
     }
+
+    const result = await executeModerationAction(modContext, action, body.message);
+
+    if (
+      result.status === 'ok' ||
+      result.code === 'already_moderated' ||
+      result.code === 'warning_delivery_failed'
+    ) {
+      clearContext(sessionId);
+    }
+
+    const statusCode =
+      result.status === 'ok'
+        ? 200
+        : result.code === 'already_moderated'
+          ? 409
+          : result.code === 'warning_delivery_failed'
+            ? 422
+            : 400;
+
+    return c.json(result, statusCode);
   } catch (_error) {
     console.error('Moderation API error:', _error);
     return c.json<ErrorResponse>(

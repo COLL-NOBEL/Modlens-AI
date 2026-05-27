@@ -32,6 +32,19 @@
       }
     ]
   },
+  "forms": {
+    "modlensModerationPopup": "/internal/forms/moderation-popup"
+  },
+  "settings": {
+    "subreddit": {
+      "gemini_api_key": {
+        "type": "string",
+        "label": "Gemini API key",
+        "helpText": "Used for AI summaries and warning generation. Stored as a secret subreddit setting.",
+        "isSecret": true
+      }
+    }
+  },
   "triggers": {
     "onAppInstall": "/internal/triggers/on-app-install"
   },

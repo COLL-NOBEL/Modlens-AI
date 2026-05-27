@@ -89,11 +89,12 @@ For each slang term found, provide:
 
   private getJsonFormatInstructions(): string {
     return `
-Respond with a single JSON object (no markdown, no code blocks) containing these fields:
+Return STRICT JSON only. Do not wrap in markdown code fences. Do not add commentary.
+The response MUST be exactly one JSON object with exactly these keys (no extra keys):
 {
   "summary": "Concise summary in the requested language (max 3-4 sentences)",
-  "hostilityScore": number (0-100),
-  "slangScore": number (0-100),
+  "hostilityScore": 0-100 number,
+  "slangScore": 0-100 number,
   "slangs": [
     {
       "term": "slang term",
@@ -109,8 +110,12 @@ Respond with a single JSON object (no markdown, no code blocks) containing these
     }
   ],
   "repliesSummary": "brief summary of replies if applicable, or empty string",
-  "replyCount": number
-}`;
+  "replyCount": non-negative number
+}
+Rules:
+- Every key above is required.
+- Use empty arrays/empty string/0 when data is unavailable.
+- Output must be valid JSON parseable by JSON.parse without preprocessing.`;
   }
 
   buildSystemPrompt(): string {

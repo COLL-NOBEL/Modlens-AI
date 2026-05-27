@@ -1,55 +1,61 @@
 import { Hono } from 'hono';
-import type { UiResponse } from '@devvit/web/shared';
+import type { Form, FormField, UiResponse } from '@devvit/web/shared';
 import { context, reddit } from '@devvit/web/server';
+import { summarizeComment, summarizePost } from '../core/summarize';
 import { storeContext } from '../core/context';
+import { getModerationLockState } from '../core/actionLock';
+import type { ModerationAction, ModerationContext } from '../../shared/api';
 
-type Source = 'post' | 'comment';
-type ThingKind = 'post' | 'comment';
-
-type NormalizedPostId = {
-  bareId: string;
-  fullname: `t3_${string}`;
-};
-
-type NormalizedCommentId = {
-  bareId: string;
-  fullname: `t1_${string}`;
-};
-
-type BodyScope = Record<string, unknown>;
+export const menu = new Hono();
 
 const REDDIT_ID_PATTERN = /^[a-z0-9]+$/i;
 const REDDIT_FULLNAME_PATTERN = /^(t1|t3)_([a-z0-9]+)$/i;
-const rawContext = context as unknown as Record<string, unknown>;
+const MODERATION_FORM_NAME = 'modlensModerationPopup';
+
+type RawRequestContext = {
+  postId?: string;
+  commentId?: string;
+  targetId?: string;
+  subredditName?: string;
+};
+
+type ThingKind = 'post' | 'comment';
+type ThingPrefix = 't3' | 't1';
+
+type NormalizedThingId = {
+  bareId: string;
+  fullname: `t1_${string}` | `t3_${string}`;
+};
+
+type PopupSummary =
+  | Awaited<ReturnType<typeof summarizePost>>
+  | Awaited<ReturnType<typeof summarizeComment>>;
+
+const kindToPrefix: Record<ThingKind, ThingPrefix> = {
+  post: 't3',
+  comment: 't1',
+};
+
+const asUserMessage = (error: unknown, fallback: string): string => {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+
+  if (typeof error === 'string' && error.trim()) {
+    return error;
+  }
+
+  return fallback;
+};
 
 const createSessionId = () =>
   `session_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
 
-const toAbsoluteRedditUrl = (urlLike: string) => {
-  if (urlLike.startsWith('http://') || urlLike.startsWith('https://')) {
-    return urlLike;
-  }
-
-  if (urlLike.startsWith('/')) {
-    return `https://www.reddit.com${urlLike}`;
-  }
-
-  return `https://www.reddit.com/${urlLike}`;
-};
-
-function normalizeThingIdForKind(
-  value: unknown,
-  kind: 'post'
-): NormalizedPostId | undefined;
-function normalizeThingIdForKind(
-  value: unknown,
-  kind: 'comment'
-): NormalizedCommentId | undefined;
-function normalizeThingIdForKind(
-  value: unknown,
+const normalizeThingIdForKind = (
+  value: string | undefined,
   kind: ThingKind
-): NormalizedPostId | NormalizedCommentId | undefined {
-  if (typeof value !== 'string') {
+): NormalizedThingId | undefined => {
+  if (!value) {
     return undefined;
   }
 
@@ -58,33 +64,20 @@ function normalizeThingIdForKind(
     return undefined;
   }
 
+  const expectedPrefix = kindToPrefix[kind];
+
   const fullnameMatch = trimmed.match(REDDIT_FULLNAME_PATTERN);
   if (fullnameMatch) {
     const prefix = fullnameMatch[1]?.toLowerCase();
     const bareId = fullnameMatch[2]?.toLowerCase();
 
-    if (!bareId) {
+    if (!bareId || prefix !== expectedPrefix) {
       return undefined;
-    }
-
-    if (kind === 'post' && prefix !== 't3') {
-      return undefined;
-    }
-
-    if (kind === 'comment' && prefix !== 't1') {
-      return undefined;
-    }
-
-    if (kind === 'post') {
-      return {
-        bareId,
-        fullname: `t3_${bareId}` as `t3_${string}`,
-      };
     }
 
     return {
       bareId,
-      fullname: `t1_${bareId}` as `t1_${string}`,
+      fullname: `${expectedPrefix}_${bareId}` as `t1_${string}` | `t3_${string}`,
     };
   }
 
@@ -94,70 +87,48 @@ function normalizeThingIdForKind(
 
   const bareId = trimmed.toLowerCase();
 
-  if (kind === 'post') {
-    return {
-      bareId,
-      fullname: `t3_${bareId}` as `t3_${string}`,
-    };
-  }
-
   return {
     bareId,
-    fullname: `t1_${bareId}` as `t1_${string}`,
+    fullname: `${expectedPrefix}_${bareId}` as `t1_${string}` | `t3_${string}`,
   };
-}
+};
 
-const getBodyScopes = (body: unknown): BodyScope[] => {
-  if (!body || typeof body !== 'object') {
-    return [];
+const pickBodyObject = (body: unknown): Record<string, unknown> => {
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    return body as Record<string, unknown>;
   }
 
-  const root = body as BodyScope;
-  const scopes: BodyScope[] = [root];
+  return {};
+};
 
-  for (const key of ['metadata', 'payload', 'data', 'context']) {
-    const nested = root[key];
-    if (nested && typeof nested === 'object') {
-      scopes.push(nested as BodyScope);
+const getFieldCandidates = (value: unknown): string[] => {
+  if (typeof value === 'string') {
+    return [value];
+  }
+
+  if (Array.isArray(value)) {
+    return value.filter((entry): entry is string => typeof entry === 'string');
+  }
+
+  if (value && typeof value === 'object') {
+    const maybeId = (value as Record<string, unknown>).id;
+    if (typeof maybeId === 'string') {
+      return [maybeId];
     }
   }
 
-  return scopes;
+  return [];
 };
 
-const getSubredditFromScopes = (scopes: BodyScope[]): string | undefined => {
-  for (const scope of scopes) {
-    const subredditName = scope.subredditName;
-    if (typeof subredditName === 'string' && subredditName.trim()) {
-      return subredditName.trim();
-    }
-  }
-
-  return undefined;
-};
-
-function getFirstMatchingId(
-  scopes: BodyScope[],
-  keys: readonly string[],
-  kind: 'post'
-): NormalizedPostId | undefined;
-function getFirstMatchingId(
-  scopes: BodyScope[],
-  keys: readonly string[],
-  kind: 'comment'
-): NormalizedCommentId | undefined;
-function getFirstMatchingId(
-  scopes: BodyScope[],
+const getFirstMatchingId = (
+  scopes: Record<string, unknown>,
   keys: readonly string[],
   kind: ThingKind
-): NormalizedPostId | NormalizedCommentId | undefined {
+): NormalizedThingId | undefined => {
   for (const key of keys) {
-    for (const scope of scopes) {
-      const normalized =
-        kind === 'post'
-          ? normalizeThingIdForKind(scope[key], 'post')
-          : normalizeThingIdForKind(scope[key], 'comment');
-
+    const candidates = getFieldCandidates(scopes[key]);
+    for (const candidate of candidates) {
+      const normalized = normalizeThingIdForKind(candidate, kind);
       if (normalized) {
         return normalized;
       }
@@ -165,119 +136,236 @@ function getFirstMatchingId(
   }
 
   return undefined;
-}
-
-const getLaunchPostUrl = (post: unknown): string => {
-  const maybePost = post as { url?: unknown; permalink?: unknown };
-
-  if (typeof maybePost.url === 'string' && maybePost.url.trim()) {
-    return toAbsoluteRedditUrl(maybePost.url);
-  }
-
-  if (typeof maybePost.permalink === 'string' && maybePost.permalink.trim()) {
-    return toAbsoluteRedditUrl(maybePost.permalink);
-  }
-
-  throw new Error('Could not determine the launch post URL.');
-};
-
-const buildLaunchUrl = (
-  post: unknown,
-  launchContext: {
-    source: Source;
-    postId: string;
-    commentId?: string;
-    sessionId: string;
-  }
-) => {
-  const launchUrl = new URL(getLaunchPostUrl(post));
-  launchUrl.searchParams.set('source', launchContext.source);
-  launchUrl.searchParams.set('postId', launchContext.postId);
-
-  if (launchContext.commentId) {
-    launchUrl.searchParams.set('commentId', launchContext.commentId);
-  }
-
-  launchUrl.searchParams.set('sessionId', launchContext.sessionId);
-  return launchUrl.toString();
-};
-
-const createLaunchPost = async (
-  subredditName: string,
-  source: Source,
-  launchContext: {
-    postId: NormalizedPostId;
-    commentId?: NormalizedCommentId;
-    sessionId: string;
-  }
-) => {
-  return reddit.submitCustomPost({
-    subredditName,
-    title:
-      source === 'post' ? 'ModLensAI post summary' : 'ModLensAI comment review',
-    entry: 'default',
-    postData: {
-      source,
-      postId: launchContext.postId.fullname,
-      sessionId: launchContext.sessionId,
-      ...(launchContext.commentId
-        ? { commentId: launchContext.commentId.fullname }
-        : {}),
-    },
-  });
 };
 
 const deriveParentPostId = async (
-  commentId: NormalizedCommentId
-): Promise<NormalizedPostId | undefined> => {
-  const comment = (await reddit.getCommentById(commentId.fullname)) as unknown as
-    | Record<string, unknown>
-    | undefined;
+  commentId: NormalizedThingId
+): Promise<NormalizedThingId | undefined> => {
+  try {
+    const comment = await reddit.getCommentById(commentId.fullname as `t1_${string}`);
+    const linkId = (comment as any).linkId;
 
-  if (!comment) {
-    return undefined;
-  }
-
-  const nestedPost = comment.post as { id?: unknown } | undefined;
-  const candidates: Array<unknown> = [
-    comment.postId,
-    comment.linkId,
-    comment.parentId,
-    nestedPost?.id,
-  ];
-
-  for (const candidate of candidates) {
-    const normalized = normalizeThingIdForKind(candidate, 'post');
-    if (normalized) {
-      return normalized;
+    if (typeof linkId === 'string') {
+      return normalizeThingIdForKind(linkId, 'post');
     }
+  } catch (error) {
+    console.error('Unable to derive parent post ID for comment', {
+      commentId: commentId.fullname,
+      error,
+    });
   }
 
   return undefined;
 };
 
-const asUserMessage = (error: unknown, fallback: string) =>
-  error instanceof Error && error.message ? error.message : fallback;
+const formatModerationAction = (action: ModerationAction | undefined) => {
+  switch (action) {
+    case 'approve':
+      return 'approve';
+    case 'remove_silent':
+      return 'delete silently';
+    case 'remove_warn':
+      return 'delete and warn';
+    default:
+      return 'unknown action';
+  }
+};
 
-export const menu = new Hono();
+const truncateForForm = (value: string, maxLength = 850): string => {
+  const trimmed = value.trim();
+
+  if (!trimmed) {
+    return '';
+  }
+
+  if (trimmed.length <= maxLength) {
+    return trimmed;
+  }
+
+  return `${trimmed.slice(0, maxLength - 1).trimEnd()}…`;
+};
+
+const buildSlangDigest = (summary: PopupSummary): string => {
+  if (!summary.slangs.length) {
+    return 'No slang or jargon detected.';
+  }
+
+  return summary.slangs
+    .slice(0, 6)
+    .map((item) => `• ${item.term}: ${item.definition || 'No definition available.'}`)
+    .join('\n');
+};
+
+const buildContextSignalsDigest = (summary: PopupSummary): string => {
+  if (summary.source === 'comment') {
+    const replyCount = summary.replyCount ?? 0;
+    const repliesSummary = truncateForForm(
+      summary.repliesSummary || 'No replies summary available.',
+      420
+    );
+
+    return `Replies analyzed: ${replyCount}\n${repliesSummary}`;
+  }
+
+  if (!summary.aggressiveComments.length) {
+    return 'No aggressive comments flagged.';
+  }
+
+  return summary.aggressiveComments
+    .slice(0, 4)
+    .map((comment) => `• u/${comment.author}: ${truncateForForm(comment.brief, 180)}`)
+    .join('\n');
+};
+
+const buildModerationForm = (
+  summary: PopupSummary,
+  lockState: ReturnType<typeof getModerationLockState>
+): Form => {
+  const fields: FormField[] = [
+    {
+      type: 'paragraph',
+      name: 'summaryText',
+      label: 'Summary',
+      disabled: true,
+      defaultValue: truncateForForm(summary.summary, 1200),
+      lineHeight: 6,
+    },
+    {
+      type: 'number',
+      name: 'hostilityScoreDisplay',
+      label: 'Hostility score (0-100)',
+      disabled: true,
+      defaultValue: summary.hostilityScore,
+    },
+    {
+      type: 'number',
+      name: 'slangScoreDisplay',
+      label: 'Slang / jargon score (0-100)',
+      disabled: true,
+      defaultValue: summary.slangScore,
+    },
+    {
+      type: 'paragraph',
+      name: 'slangDigest',
+      label: 'Detected slang / jargon',
+      disabled: true,
+      defaultValue: buildSlangDigest(summary),
+      lineHeight: 5,
+    },
+    {
+      type: 'paragraph',
+      name: 'contextSignals',
+      label:
+        summary.source === 'post'
+          ? 'Potentially aggressive context'
+          : 'Reply thread context',
+      disabled: true,
+      defaultValue: buildContextSignalsDigest(summary),
+      lineHeight: 5,
+    },
+  ];
+
+  if (lockState.isActionLocked) {
+    fields.push({
+      type: 'paragraph',
+      name: 'actionLockNotice',
+      label: 'Moderation status',
+      disabled: true,
+      defaultValue: `This item already has a completed moderation action (${formatModerationAction(lockState.lockedAction)}). Additional actions are disabled.`,
+      lineHeight: 3,
+    });
+  }
+
+  fields.push({
+    type: 'select',
+    name: 'actionSelection',
+    label: 'Moderation action',
+    required: true,
+    disabled: lockState.isActionLocked,
+    multiSelect: false,
+    options: [
+      { label: 'Approve', value: 'approve' },
+      {
+        label: summary.source === 'post' ? 'Delete silently' : 'Remove silently',
+        value: 'remove_silent',
+      },
+      {
+        label: summary.source === 'post' ? 'Delete and warn' : 'Remove and warn',
+        value: 'remove_warn',
+      },
+    ],
+  });
+
+  fields.push({
+    type: 'paragraph',
+    name: 'warningMessage',
+    label:
+      summary.source === 'post'
+        ? 'Warning message (used only for delete and warn)'
+        : 'Warning message (used only for remove and warn)',
+    helpText:
+      'Leave blank to auto-generate a warning. This field is ignored for approve/delete silently.',
+    disabled: lockState.isActionLocked,
+    lineHeight: 5,
+  });
+
+  return {
+    title:
+      summary.source === 'post'
+        ? 'ModLensAI: Post moderation'
+        : 'ModLensAI: Comment moderation',
+    description: lockState.isActionLocked
+      ? 'An action has already been applied to this item. Review details below.'
+      : 'Review analysis, then choose one moderation action.',
+    acceptLabel: lockState.isActionLocked ? 'Close' : 'Apply action',
+    cancelLabel: 'Cancel',
+    fields,
+  };
+};
+
+const buildSummaryPayload = async (
+  moderationContext: ModerationContext
+): Promise<PopupSummary> => {
+  if (moderationContext.source === 'comment') {
+    if (!moderationContext.commentId) {
+      throw new Error('A valid comment ID is required to summarize this comment.');
+    }
+
+    return summarizeComment(
+      moderationContext.commentId,
+      'English',
+      moderationContext.subredditName
+    );
+  }
+
+  if (!moderationContext.postId) {
+    throw new Error('A valid post ID is required to summarize this post.');
+  }
+
+  return summarizePost(
+    moderationContext.postId,
+    'English',
+    moderationContext.subredditName
+  );
+};
 
 menu.post('/post-summary', async (c) => {
-  const body = (await c.req.json().catch(() => null)) as unknown;
-  const scopes = getBodyScopes(body);
+  const rawBody = await c.req.json().catch(() => ({}));
+  const body = pickBodyObject(rawBody);
+  const scopes = pickBodyObject(body.scopes);
+  const rawContext = pickBodyObject(body.context) as RawRequestContext;
 
   try {
     const subredditName =
-      (typeof context.subredditName === 'string' && context.subredditName) ||
-      getSubredditFromScopes(scopes);
+      context.subredditName ||
+      rawContext.subredditName ||
+      (typeof scopes.subredditName === 'string' ? scopes.subredditName : undefined);
 
     const postId =
       normalizeThingIdForKind(context.postId, 'post') ??
+      normalizeThingIdForKind(rawContext.postId, 'post') ??
       normalizeThingIdForKind(rawContext.targetId, 'post') ??
-      getFirstMatchingId(
-        scopes,
-        ['postId', 'thingId', 'targetId', 'id'],
-        'post'
-      );
+      getFirstMatchingId(scopes, ['postId', 'post_id', 'targetId'], 'post');
 
     if (!subredditName) {
       throw new Error(
@@ -291,30 +379,34 @@ menu.post('/post-summary', async (c) => {
       );
     }
 
-    const sessionId = createSessionId();
-
-    const launchPost = await createLaunchPost(subredditName, 'post', {
-      postId,
-      sessionId,
-    });
-
-    storeContext(sessionId, {
+    const moderationContext: ModerationContext = {
+      source: 'post',
       postId: postId.fullname,
       commentId: undefined,
-      source: 'post',
       subredditName,
-    });
+    };
 
-    const navigateTo = buildLaunchUrl(launchPost, {
-      source: 'post',
-      postId: postId.bareId,
-      sessionId,
-    });
+    const lockState = getModerationLockState(moderationContext);
+
+    const sessionId = createSessionId();
+    storeContext(sessionId, moderationContext);
+
+    const summary = await buildSummaryPayload(moderationContext);
+    const form = buildModerationForm(summary, lockState);
 
     return c.json<UiResponse>(
       {
-        navigateTo,
-        showToast: 'ModLensAI: Analyzing post...',
+        showForm: {
+          name: MODERATION_FORM_NAME,
+          form,
+          data: {
+            actionSelection: [lockState.lockedAction ?? 'approve'],
+            warningMessage: '',
+          },
+        },
+        showToast: lockState.isActionLocked
+          ? `This post already has a moderation action (${formatModerationAction(lockState.lockedAction)}).`
+          : 'ModLensAI analysis ready.',
       },
       200
     );
@@ -336,28 +428,28 @@ menu.post('/post-summary', async (c) => {
           'Unable to open ModLensAI for this post. Please try again.'
         ),
       },
-      400
+      200
     );
   }
 });
 
 menu.post('/comment-summary', async (c) => {
-  const body = (await c.req.json().catch(() => null)) as unknown;
-  const scopes = getBodyScopes(body);
+  const rawBody = await c.req.json().catch(() => ({}));
+  const body = pickBodyObject(rawBody);
+  const scopes = pickBodyObject(body.scopes);
+  const rawContext = pickBodyObject(body.context) as RawRequestContext;
 
   try {
     const subredditName =
-      (typeof context.subredditName === 'string' && context.subredditName) ||
-      getSubredditFromScopes(scopes);
+      context.subredditName ||
+      rawContext.subredditName ||
+      (typeof scopes.subredditName === 'string' ? scopes.subredditName : undefined);
 
     const commentId =
       normalizeThingIdForKind(context.commentId, 'comment') ??
+      normalizeThingIdForKind(rawContext.commentId, 'comment') ??
       normalizeThingIdForKind(rawContext.targetId, 'comment') ??
-      getFirstMatchingId(
-        scopes,
-        ['commentId', 'comment_id', 'targetId', 'thingId', 'id'],
-        'comment'
-      );
+      getFirstMatchingId(scopes, ['commentId', 'comment_id', 'targetId'], 'comment');
 
     if (!subredditName) {
       throw new Error(
@@ -373,44 +465,41 @@ menu.post('/comment-summary', async (c) => {
 
     let postId =
       normalizeThingIdForKind(context.postId, 'post') ??
-      getFirstMatchingId(scopes, ['postId', 'post_id', 'targetId'], 'post');
+      normalizeThingIdForKind(rawContext.postId, 'post') ??
+      getFirstMatchingId(scopes, ['postId', 'post_id'], 'post');
 
     if (!postId) {
       postId = await deriveParentPostId(commentId);
     }
 
-    if (!postId) {
-      throw new Error(
-        'Unable to open ModLensAI for this comment because the parent post could not be determined.'
-      );
-    }
+    const moderationContext: ModerationContext = {
+      source: 'comment',
+      postId: postId?.fullname,
+      commentId: commentId.fullname,
+      subredditName,
+    };
+
+    const lockState = getModerationLockState(moderationContext);
 
     const sessionId = createSessionId();
+    storeContext(sessionId, moderationContext);
 
-    const launchPost = await createLaunchPost(subredditName, 'comment', {
-      postId,
-      commentId,
-      sessionId,
-    });
-
-    storeContext(sessionId, {
-      postId: postId.fullname,
-      commentId: commentId.fullname,
-      source: 'comment',
-      subredditName,
-    });
-
-    const navigateTo = buildLaunchUrl(launchPost, {
-      source: 'comment',
-      postId: postId.bareId,
-      commentId: commentId.bareId,
-      sessionId,
-    });
+    const summary = await buildSummaryPayload(moderationContext);
+    const form = buildModerationForm(summary, lockState);
 
     return c.json<UiResponse>(
       {
-        navigateTo,
-        showToast: 'ModLensAI: Analyzing comment thread...',
+        showForm: {
+          name: MODERATION_FORM_NAME,
+          form,
+          data: {
+            actionSelection: [lockState.lockedAction ?? 'approve'],
+            warningMessage: '',
+          },
+        },
+        showToast: lockState.isActionLocked
+          ? `This comment already has a moderation action (${formatModerationAction(lockState.lockedAction)}).`
+          : 'ModLensAI analysis ready.',
       },
       200
     );
@@ -433,7 +522,7 @@ menu.post('/comment-summary', async (c) => {
           'Unable to open ModLensAI for this comment. Please try again.'
         ),
       },
-      400
+      200
     );
   }
 });

@@ -1,10 +1,12 @@
+import { reddit } from '@devvit/web/server';
+import { getGeminiConfig } from './geminiConfig';
+
 async function generateAIWarning(
   context: string,
   userName: string,
   contentType: 'post' | 'comment'
 ): Promise<string | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  const apiUrl = process.env.GEMINI_API_URL;
+  const { apiKey, apiUrl } = await getGeminiConfig();
 
   if (!apiKey || !apiUrl) {
     return null;
@@ -41,7 +43,9 @@ Write ONLY the warning message, nothing else.`;
     if (!response.ok) return null;
 
     const data = await response.json();
-    return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
+    const generatedMessage = data.candidates?.[0]?.content?.parts?.[0]?.text;
+
+    return typeof generatedMessage === 'string' ? generatedMessage.trim() : null;
   } catch (error) {
     console.error('Failed to generate AI warning:', error);
     return null;
@@ -53,7 +57,6 @@ export async function createWarningMessage(
   contentType: 'post' | 'comment',
   reason?: string
 ): Promise<string> {
-  // Try AI-generated warning first
   const aiWarning = await generateAIWarning(
     reason || 'Community guidelines violation',
     userName,
@@ -64,7 +67,6 @@ export async function createWarningMessage(
     return aiWarning;
   }
 
-  // Fallback to template warnings - guaranteed to return a string
   const templates: string[] = [
     `Hi u/${userName}, your ${contentType} has been removed for violating our community guidelines. Please review the rules before posting again. We want to keep our community safe and respectful for everyone.`,
 
@@ -73,31 +75,86 @@ export async function createWarningMessage(
     `Hey u/${userName}, your ${contentType} was removed because it went against our community guidelines. We encourage respectful and constructive discussions. Feel free to repost following our rules.`,
   ];
 
-  // TypeScript can now verify this will always be a string
   const index = Math.floor(Math.random() * templates.length);
   return templates[index] as string;
 }
+
+export type WarningDeliveryResult =
+  | {
+      sent: true;
+      channel: 'modmail' | 'private_message';
+      conversationId?: string;
+    }
+  | {
+      sent: false;
+      error: string;
+    };
+
+const normalizeUserName = (value: string) => value.replace(/^u\//i, '').trim();
+
+const normalizeSubredditName = (value: string) => value.replace(/^r\//i, '').trim();
 
 export async function sendWarningToUser(
   userName: string,
   message: string,
   subredditName: string
-): Promise<boolean> {
+): Promise<WarningDeliveryResult> {
+  const normalizedUserName = normalizeUserName(userName);
+  const normalizedSubredditName = normalizeSubredditName(subredditName);
+
+  if (!normalizedUserName) {
+    return {
+      sent: false,
+      error: 'Invalid username for warning delivery.',
+    };
+  }
+
+  if (!normalizedSubredditName) {
+    return {
+      sent: false,
+      error: 'Subreddit name is required to send moderator warnings.',
+    };
+  }
+
+  const subject = `Regarding your removed content in r/${normalizedSubredditName}`;
+
   try {
-    // Note: Devvit might not support direct PMs, so we'll use modmail or comments
-    // For now, we'll log it and return success
-    console.log(`Warning would be sent to u/${userName}:`, message);
-    console.log(`From r/${subredditName}`);
+    const modmail = await reddit.modMail.createConversation({
+      subredditName: normalizedSubredditName,
+      subject,
+      body: message,
+      to: `u/${normalizedUserName}`,
+      isAuthorHidden: true,
+    });
 
-    // TODO: Implement actual message sending when Devvit supports it
-    // Options:
-    // 1. Use modmail
-    // 2. Post a comment reply
-    // 3. Use Reddit's API directly
+    return {
+      sent: true,
+      channel: 'modmail',
+      conversationId: modmail.conversation.id,
+    };
+  } catch (modmailError) {
+    const modmailMessage =
+      modmailError instanceof Error ? modmailError.message : 'unknown modmail error';
 
-    return true;
-  } catch (error) {
-    console.error('Failed to send warning:', error);
-    return false;
+    try {
+      await reddit.sendPrivateMessage({
+        to: normalizedUserName,
+        subject,
+        text: message,
+      });
+
+      return {
+        sent: true,
+        channel: 'private_message',
+      };
+    } catch (pmError) {
+      const pmMessage =
+        pmError instanceof Error ? pmError.message : 'unknown private-message error';
+
+      return {
+        sent: false,
+        error: `modmail failed (${modmailMessage}); private message failed (${pmMessage})`,
+      };
+    }
   }
 }
