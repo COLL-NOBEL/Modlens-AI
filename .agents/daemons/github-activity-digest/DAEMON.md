@@ -20,7 +20,7 @@ schedule: "0 15 * * 1-5"
 
 Use this repository-specific value:
 
-- Slack channel: `<slack_channel_name>`
+- Slack channel: `#modlens-ai`
 
 ## Scope
 
@@ -57,6 +57,16 @@ If fewer than two meaningful items exist, do not post unless the single item is 
 If no item meets the signal threshold, no-op silently.
 
 No-op silently when there has been no repository activity since the previous scheduled run.
+
+## Duplicate-post detection
+
+Before posting, scan recent messages in `#modlens-ai` for a digest header matching today's UTC date:
+
+`*GitHub daily digest (YYYY-MM-DD UTC)*`
+
+If a message for the current UTC date already exists, no-op silently.
+
+If message-history access is incomplete or ambiguous, no-op rather than risking a duplicate post.
 
 ## Output format
 

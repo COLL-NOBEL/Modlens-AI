@@ -1,41 +1,50 @@
-# Label taxonomy template
+# Modlens label taxonomy
 
-Replace this file with the team's actual Linear label taxonomy.
+This taxonomy is adapted from current repository label conventions and should be treated as version `2026-05-27` until the team provides a Linear-native update.
 
 ## Required label families
 
-Example required families:
+Each open issue should have exactly one label from the `type` family:
 
-- `type/*`: what kind of work this is
-- `area/*`: product or system area
-- `source/*`: where the work originated
+- `bug`
+- `enhancement`
+- `documentation`
+- `question`
 
-## Example labels
+## Optional routing labels
 
-Types:
+These labels are optional and can coexist with any `type` label:
 
-- `type/bug`
-- `type/feature`
-- `type/improvement`
-- `type/research`
+- `help wanted`
+- `good first issue`
 
-Areas:
+## Restricted labels
 
-- `area/frontend`
-- `area/backend`
-- `area/platform`
-- `area/docs`
+These labels are not auto-added by this daemon and should only be proposed in a repair comment when relevant:
 
-Sources:
-
-- `source/customer`
-- `source/team-request`
-- `source/monitoring`
+- `dependencies`
+- `javascript`
+- `duplicate`
+- `invalid`
+- `wontfix`
 
 ## Deprecated labels
 
-List labels the daemon must never apply.
+No deprecated labels are currently defined.
 
-```text
-deprecated/example
-```
+## Automatic add policy
+
+Allowed automatic additions are limited to the `type` family labels:
+
+- `bug`
+- `enhancement`
+- `documentation`
+- `question`
+
+The daemon must not auto-add optional routing labels or restricted labels.
+
+## Removal policy
+
+The daemon must not remove labels automatically.
+
+When existing labels conflict with this taxonomy, the daemon posts one repair proposal comment and leaves labels unchanged.

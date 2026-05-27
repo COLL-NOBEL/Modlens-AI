@@ -7,7 +7,8 @@ routines:
   - Add unambiguous missing labels or post one compact repair proposal when labels conflict.
 deny:
   - Do not apply deprecated labels.
-  - Do not remove or replace existing labels unless the taxonomy explicitly allows that exact repair.
+  - Do not remove existing labels automatically.
+  - Do not replace existing labels automatically.
   - Do not change issue status, priority, assignee, project, cycle, estimate, due date, or body.
   - Do not guess between two plausible labels in the same required label family.
   - Do not repeat the same repair proposal for an unchanged conflict.
@@ -21,6 +22,23 @@ schedule: '0 */4 * * *'
 Read `references/label-taxonomy.md` before deciding labels.
 
 If the taxonomy is missing, stale, contradictory, or does not mention a required label family, no-op and ask for taxonomy clarification.
+
+## Allowed automatic label additions
+
+For this repository adaptation, only these labels may be auto-added:
+
+- `bug`
+- `enhancement`
+- `documentation`
+- `question`
+
+Never auto-add `help wanted`, `good first issue`, `dependencies`, `javascript`, `duplicate`, `invalid`, or `wontfix`.
+
+## Removal policy
+
+Do not remove labels automatically.
+
+When label conflicts are detected, post one repair proposal comment and keep existing labels unchanged.
 
 ## Scope
 
@@ -55,9 +73,9 @@ Use one concise issue comment:
 ```md
 Label repair needed
 
-Recommended labels: <labels>
-Reason: <short rationale>
-Blocked because: <specific uncertainty or conflict>
+Recommended labels: comma-separated label list
+Reason: short rationale based on issue evidence
+Blocked because: specific uncertainty or conflict
 ```
 
 ## Limits

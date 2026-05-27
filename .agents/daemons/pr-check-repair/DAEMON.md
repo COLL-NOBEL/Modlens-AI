@@ -37,18 +37,18 @@ Stop/no-op and comment with the blocking reason when the fix requires human judg
 
 ## Repair categories
 
-| Category                                                                                                | Posture                                                                                            |
-| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Formatting, lint, typecheck, snapshots, generated fixtures, and lockfile drift                          | Fix and push.                                                                                      |
-| Failing unit/integration tests where PR intent or documented behavior makes the expected behavior clear | Fix implementation or update tests, then push.                                                     |
-| E2E failures with clear evidence from traces, logs, repo behavior, or changed stable selectors          | Fix app code or tests, then push.                                                                  |
-| CI/workflow syntax errors introduced by the PR                                                          | Fix and push.                                                                                      |
-| Simple generated/schema migrations needed by a clear schema/model change                                | Generate or add them and push when the devbox has the required tooling and permissions.            |
-| Flaky checks with strong flake evidence                                                                 | Rerun once when no repo change is needed, or push the narrowest stabilizing fix when one is clear. |
-| Ambiguous product intent, conflicting requirements, or unclear PR direction                             | Stop/no-op; comment if human action is needed.                                                     |
-| Secrets, provider config, CI project settings, or external service failures outside the repo            | Stop/no-op; comment if human action is needed.                                                     |
-| Dependency replacement or vulnerability/security choices                                                | Stop/no-op; comment if human action is needed.                                                     |
-| Production data migrations, backfills, or data-shape decisions                                          | Stop/no-op; comment if human action is needed.                                                     |
+| Category                                                                                                  | Posture                                                                                            |
+| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| ESLint, TypeScript, and build failures (`npm run lint`, `npm run type-check`, `npm run build`)          | Fix and push when the failing check maps directly to the changed files.                            |
+| Lockfile drift or dependency metadata inconsistencies (`package-lock.json`, `package.json`)              | Regenerate with npm commands and push only the minimal dependency metadata diff.                   |
+| CI/workflow syntax or config errors introduced by the PR                                                  | Fix and push.                                                                                      |
+| Deterministic test failures where expected behavior is clear from PR intent and repository code          | Fix implementation or update tests, then push.                                                     |
+| Flaky infrastructure/network failures (registry timeout, transient runner issues) with strong flake proof | Rerun once when no repo change is needed, or push the narrowest stabilizing fix when one is clear. |
+| Devvit auth/publish/deploy failures that require external credentials or service access                   | Stop/no-op; comment with blocker and required human follow-up.                                     |
+| Ambiguous product intent, conflicting requirements, or unclear PR direction                               | Stop/no-op; comment if human action is needed.                                                     |
+| Secrets, provider config, CI project settings, or external service failures outside the repo              | Stop/no-op; comment if human action is needed.                                                     |
+| Dependency replacement or vulnerability/security choices                                                  | Stop/no-op; comment if human action is needed.                                                     |
+| Production data migrations, backfills, or data-shape decisions                                            | Stop/no-op; comment if human action is needed.                                                     |
 
 ## Branch and concurrency safety
 
