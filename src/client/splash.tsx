@@ -1,6 +1,6 @@
 import './index.css';
 
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LoadingSkeleton } from './components/LoadingSkeleton';
 import { ErrorDisplay } from './components/ErrorDisplay';
@@ -222,7 +222,7 @@ const getInitialParams = (): InitialParams => {
 
 const CompactUI = () => {
   // Get initial params once
-  const initialParams = getInitialParams();
+  const initialParams = useMemo(() => getInitialParams(), []);
 
   const [status, setStatus] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
@@ -354,7 +354,7 @@ const CompactUI = () => {
     };
 
     void loadSummary();
-  }, [language]);
+  }, [initialParams, language]);
 
   const sendAction = async (
     action: 'approve' | 'remove_warn' | 'remove_silent',
