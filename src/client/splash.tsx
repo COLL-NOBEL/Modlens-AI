@@ -1,6 +1,6 @@
 import './index.css';
 
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LoadingSkeleton } from './components/LoadingSkeleton';
 import { ErrorDisplay } from './components/ErrorDisplay';
@@ -20,6 +20,8 @@ type AggressiveComment = {
   brief: string;
 };
 
+type ModerationAction = 'approve' | 'remove_warn' | 'remove_silent';
+
 type SummaryData = {
   type: 'summary';
   source: 'post' | 'comment';
@@ -32,6 +34,18 @@ type SummaryData = {
   repliesSummary?: string;
   replyCount?: number;
   sessionId?: string;
+  postId?: string;
+  commentId?: string;
+  isActionLocked?: boolean;
+  lockedAction?: ModerationAction;
+  lockedAt?: string;
+};
+
+type ModerateApiResponse = {
+  status: 'ok' | 'error';
+  message?: string;
+  code?: 'already_moderated' | 'warning_delivery_failed' | string;
+  lockedAction?: ModerationAction;
 };
 
 type AnalysisStep = {
@@ -48,6 +62,26 @@ const languageOptions = [
 
 type LanguageOption = (typeof languageOptions)[number]['name'];
 
+type ModerationPayloadContext = {
+  source: 'post' | 'comment';
+  postId: string | undefined;
+  commentId: string | undefined;
+};
+
+type InitialParams = {
+  pathIds: {
+    postId: string | undefined;
+    commentId: string | undefined;
+  };
+  queryPostId: string | undefined;
+  queryCommentId: string | undefined;
+  urlSessionId: string | undefined;
+  initialSource: 'post' | 'comment';
+};
+
+const REDDIT_ID_PATTERN = /^[a-z0-9]+$/i;
+const REDDIT_FULLNAME_PATTERN = /^(t1|t3)_([a-z0-9]+)$/i;
+
 const parseRedditPath = (pathname: string) => {
   const segments = pathname.split('/').filter(Boolean);
   const commentsIndex = segments.indexOf('comments');
@@ -63,31 +97,157 @@ const parseRedditPath = (pathname: string) => {
   return { postId, commentId };
 };
 
+const normalizeSessionId = (...candidates: Array<string | null | undefined>) => {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+
+  return undefined;
+};
+
+const normalizeThingId = (
+  value: string | null | undefined,
+  expectedPrefix: 't1' | 't3'
+) => {
+  if (!value) {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const fullnameMatch = trimmed.match(REDDIT_FULLNAME_PATTERN);
+  if (fullnameMatch) {
+    const prefix = fullnameMatch[1]?.toLowerCase();
+    const bareId = fullnameMatch[2]?.toLowerCase();
+    if (!bareId || prefix !== expectedPrefix) {
+      return undefined;
+    }
+    return bareId;
+  }
+
+  if (!REDDIT_ID_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+
+  return trimmed.toLowerCase();
+};
+
+const toPrefixedThingId = (
+  value: string | null | undefined,
+  expectedPrefix: 't1' | 't3'
+) => {
+  const bareId = normalizeThingId(value, expectedPrefix);
+  return bareId ? `${expectedPrefix}_${bareId}` : undefined;
+};
+
+const resolveUrlContext = (
+  params: URLSearchParams,
+  pathIds: ReturnType<typeof parseRedditPath>
+): ModerationPayloadContext => {
+  const postId = toPrefixedThingId(
+    params.get('postId') ?? pathIds.postId,
+    't3'
+  );
+  const commentId = toPrefixedThingId(
+    params.get('commentId') ?? pathIds.commentId,
+    't1'
+  );
+  const sourceParam = params.get('source');
+
+  const source: 'post' | 'comment' =
+    sourceParam === 'comment'
+      ? 'comment'
+      : sourceParam === 'post'
+        ? 'post'
+        : commentId
+          ? 'comment'
+          : 'post';
+
+  return {
+    source,
+    postId,
+    commentId,
+  };
+};
+
+const resolveModerationPayloadContext = (
+  summaryData: SummaryData | null,
+  params: URLSearchParams,
+  pathIds: ReturnType<typeof parseRedditPath>
+): ModerationPayloadContext => {
+  const urlContext = resolveUrlContext(params, pathIds);
+
+  const summarySource =
+    summaryData?.source === 'comment'
+      ? 'comment'
+      : summaryData?.source === 'post'
+        ? 'post'
+        : undefined;
+
+  const summaryPostId = toPrefixedThingId(summaryData?.postId, 't3');
+  const summaryCommentId = toPrefixedThingId(summaryData?.commentId, 't1');
+
+  const source = summarySource ?? urlContext.source;
+  const postId = summaryPostId ?? urlContext.postId;
+  const commentId =
+    source === 'comment' ? summaryCommentId ?? urlContext.commentId : undefined;
+
+  return {
+    source,
+    postId,
+    commentId,
+  };
+};
+
 // Compute initial values outside component to avoid setState in effect
-const getInitialParams = () => {
+const getInitialParams = (): InitialParams => {
   const params = new URLSearchParams(window.location.search);
   const pathIds = parseRedditPath(window.location.pathname);
-  const queryPostId = params.get('postId') ?? undefined;
-  const queryCommentId = params.get('commentId') ?? undefined;
+  const queryPostId = toPrefixedThingId(params.get('postId'), 't3');
+  const queryCommentId = toPrefixedThingId(params.get('commentId'), 't1');
+  const normalizedPathIds = {
+    postId: toPrefixedThingId(pathIds.postId, 't3'),
+    commentId: toPrefixedThingId(pathIds.commentId, 't1'),
+  };
+
+  const sourceParam = params.get('source');
   const initialSource =
-    params.get('source') === 'comment' ||
-    Boolean(queryCommentId) ||
-    Boolean(pathIds.commentId)
+    sourceParam === 'comment' ||
+    (sourceParam !== 'post' &&
+      (Boolean(queryCommentId) || Boolean(normalizedPathIds.commentId)))
       ? 'comment'
       : 'post';
 
   return {
-    params,
-    pathIds,
+    pathIds: normalizedPathIds,
     queryPostId,
     queryCommentId,
+    urlSessionId: normalizeSessionId(params.get('sessionId')),
     initialSource,
   };
 };
 
+const formatActionLabel = (action?: ModerationAction | null) => {
+  switch (action) {
+    case 'approve':
+      return 'approve';
+    case 'remove_silent':
+      return 'delete silently';
+    case 'remove_warn':
+      return 'delete and warn';
+    default:
+      return 'moderate';
+  }
+};
+
 const CompactUI = () => {
   // Get initial params once
-  const initialParams = getInitialParams();
+  const initialParams = useMemo(() => getInitialParams(), []);
 
   const [status, setStatus] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
@@ -101,16 +261,26 @@ const CompactUI = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [source, setSource] = useState<'post' | 'comment'>(
-    initialParams.initialSource as 'post' | 'comment'
+    initialParams.initialSource
   );
   const [summaryData, setSummaryData] = useState<SummaryData | null>(null);
-  const [sessionId, setSessionId] = useState<string>('');
+  const [sessionId, setSessionId] = useState<string>(
+    initialParams.urlSessionId ?? ''
+  );
   const [analysisSteps, setAnalysisSteps] = useState<AnalysisStep[]>([
     { label: 'Fetching content...', status: 'loading' },
     { label: 'Analyzing with AI...', status: 'pending' },
     { label: 'Detecting slang terms...', status: 'pending' },
     { label: 'Checking hostility...', status: 'pending' },
   ]);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
+  const [actionLock, setActionLock] = useState<{
+    isLocked: boolean;
+    lockedAction: ModerationAction | null;
+  }>({
+    isLocked: false,
+    lockedAction: null,
+  });
 
   const { breakpoint } = useResponsive();
 
@@ -124,7 +294,7 @@ const CompactUI = () => {
   };
 
   useEffect(() => {
-    const { queryPostId, queryCommentId, initialSource, pathIds } =
+    const { queryPostId, queryCommentId, initialSource, pathIds, urlSessionId } =
       initialParams;
 
     console.debug('splash parsed', {
@@ -134,6 +304,7 @@ const CompactUI = () => {
       queryPostId,
       queryCommentId,
       initialSource,
+      urlSessionId,
     });
 
     const loadSummary = async () => {
@@ -148,20 +319,17 @@ const CompactUI = () => {
           { label: 'Checking hostility...', status: 'pending' },
         ]);
 
-        const urlSessionId = new URLSearchParams(window.location.search).get(
-          'sessionId'
-        );
-        if (urlSessionId) {
-          setSessionId(urlSessionId);
-        }
-
-
         const queryParts = [
           `source=${encodeURIComponent(initialSource)}`,
           `language=${encodeURIComponent(language)}`,
         ];
         const finalPostId = queryPostId ?? pathIds.postId;
         const finalCommentId = queryCommentId ?? pathIds.commentId;
+
+        if (urlSessionId) {
+          queryParts.push(`sessionId=${encodeURIComponent(urlSessionId)}`);
+        }
+
         if (finalPostId) {
           queryParts.push(`postId=${encodeURIComponent(finalPostId)}`);
         }
@@ -192,16 +360,32 @@ const CompactUI = () => {
           throw new Error(json?.message ?? 'Failed to load summary');
         }
 
-        if (json.sessionId && !sessionId) {
-          setSessionId(json.sessionId);
+        const summary = json as SummaryData;
+        setSessionId((prev) =>
+          normalizeSessionId(summary.sessionId, urlSessionId, prev) ?? prev
+        );
+
+        setSummaryData(summary);
+        if (summary.source) {
+          setSource(summary.source);
         }
 
-        setSummaryData(json as SummaryData);
-        if ((json as SummaryData).source) {
-          setSource((json as SummaryData).source);
-        }
+        const isLocked = Boolean(summary.isActionLocked);
+        setActionLock({
+          isLocked,
+          lockedAction: summary.lockedAction ?? null,
+        });
 
-        showToast('Analysis complete!', 'success');
+        if (isLocked) {
+          setShowWarnBox(false);
+          setStatus(
+            `This item already has a moderation action (${formatActionLabel(summary.lockedAction)}).`
+          );
+          showToast('Item already moderated; additional actions are disabled.', 'warning');
+        } else {
+          setStatus(null);
+          showToast('Analysis complete!', 'success');
+        }
       } catch (err) {
         const errorMessage =
           err instanceof Error ? err.message : 'Unknown error';
@@ -218,19 +402,35 @@ const CompactUI = () => {
     };
 
     void loadSummary();
-  }, [language]);
+  }, [initialParams, language]);
 
-  const sendAction = async (
-    action: 'approve' | 'remove_warn' | 'remove_silent',
-    message?: string
-  ) => {
+  const sendAction = async (action: ModerationAction, message?: string) => {
+    if (actionLock.isLocked) {
+      const lockMessage = `A moderation action was already applied (${formatActionLabel(actionLock.lockedAction)}).`;
+      setStatus(lockMessage);
+      showToast(lockMessage, 'warning');
+      return;
+    }
+
+    if (isSubmittingAction) {
+      return;
+    }
+
+    setIsSubmittingAction(true);
     setStatus('Applying action...');
+
     try {
-      // Get postId/commentId from URL params directly
       const urlParams = new URLSearchParams(window.location.search);
-      const postId = urlParams.get('postId');
-      const commentId = urlParams.get('commentId');
-      const source = urlParams.get('source') || 'post';
+      const moderationContext = resolveModerationPayloadContext(
+        summaryData,
+        urlParams,
+        parseRedditPath(window.location.pathname)
+      );
+      const effectiveSessionId = normalizeSessionId(
+        sessionId,
+        summaryData?.sessionId,
+        urlParams.get('sessionId')
+      );
 
       const response = await fetch('/api/moderate', {
         method: 'POST',
@@ -238,54 +438,75 @@ const CompactUI = () => {
         body: JSON.stringify({
           action,
           message,
-          sessionId: sessionId,
-          // Pass context directly in the request body
-          postId: postId ? `t3_${postId}` : undefined,
-          commentId: commentId ? `t1_${commentId}` : undefined,
-          source: source,
+          sessionId: effectiveSessionId,
+          postId: moderationContext.postId,
+          commentId: moderationContext.commentId,
+          source: moderationContext.source,
         }),
       });
 
-      const json = await response.json();
+      const json = (await response.json()) as ModerateApiResponse;
+
       if (response.ok) {
-        setStatus(json.message ?? 'Action completed');
-        showToast(json.message ?? 'Action completed', 'success');
+        const successMessage = json.message ?? 'Action completed';
+        setStatus(successMessage);
+        showToast(successMessage, 'success');
+        setActionLock({ isLocked: true, lockedAction: action });
+        setShowWarnBox(false);
       } else {
-        setStatus(json.message ?? 'Action failed');
-        showToast(json.message ?? 'Action failed', 'error');
+        const failureMessage = json.message ?? 'Action failed';
+        setStatus(failureMessage);
+        showToast(failureMessage, 'error');
+
+        if (
+          json.code === 'already_moderated' ||
+          json.code === 'warning_delivery_failed'
+        ) {
+          setActionLock({
+            isLocked: true,
+            lockedAction:
+              json.lockedAction ??
+              (json.code === 'warning_delivery_failed' ? 'remove_warn' : null),
+          });
+          setShowWarnBox(false);
+        }
       }
-    } catch (_err) {
+    } catch {
       setStatus('Network error');
       showToast('Network error occurred', 'error');
+    } finally {
+      setIsSubmittingAction(false);
+      setTimeout(() => setStatus(null), 2500);
     }
-
-    setTimeout(() => setStatus(null), 2500);
   };
 
   const autoGenerate = async () => {
+    if (actionLock.isLocked || isSubmittingAction) {
+      return;
+    }
+
     try {
       setStatus('Generating AI warning...');
       const urlParams = new URLSearchParams(window.location.search);
-      const postId = urlParams.get('postId');
-      const commentId = urlParams.get('commentId');
-      const source = urlParams.get('source') || summaryData?.source || 'post';
+      const moderationContext = resolveModerationPayloadContext(
+        summaryData,
+        urlParams,
+        parseRedditPath(window.location.pathname)
+      );
+      const effectiveSessionId = normalizeSessionId(
+        sessionId,
+        summaryData?.sessionId,
+        urlParams.get('sessionId')
+      );
 
       const response = await fetch('/api/generate-warning', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId: sessionId,
-          postId: postId
-            ? postId.startsWith('t3_')
-              ? postId
-              : `t3_${postId}`
-            : undefined,
-          commentId: commentId
-            ? commentId.startsWith('t1_')
-              ? commentId
-              : `t1_${commentId}`
-            : undefined,
-          source: source,
+          sessionId: effectiveSessionId,
+          postId: moderationContext.postId,
+          commentId: moderationContext.commentId,
+          source: moderationContext.source,
         }),
       });
 
@@ -300,7 +521,7 @@ const CompactUI = () => {
         );
         setStatus('Using template warning');
       }
-    } catch (_err) {
+    } catch {
       setWarningText(
         'Hello, your content was removed because it violated subreddit rules. Please review the rules before posting again.'
       );
@@ -341,6 +562,11 @@ const CompactUI = () => {
 
   const isMobile = breakpoint === 'mobile';
   const isTablet = breakpoint === 'tablet';
+  const moderationControlsDisabled =
+    actionLock.isLocked || isSubmittingAction;
+  const actionLockStatusMessage = actionLock.isLocked
+    ? `One-action guard active: already moderated via ${formatActionLabel(actionLock.lockedAction)}.`
+    : null;
 
   return (
     <>
@@ -647,6 +873,7 @@ const CompactUI = () => {
             }}
           >
             <button
+              disabled={moderationControlsDisabled}
               onClick={() => {
                 void sendAction('approve');
               }}
@@ -659,21 +886,31 @@ const CompactUI = () => {
                 color: '#cbd5e1',
                 fontWeight: 700,
                 border: '1px solid #2563eb',
-                cursor: 'pointer',
+                cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                opacity: moderationControlsDisabled ? 0.6 : 1,
                 transition: 'all 0.2s ease',
                 fontSize: isMobile ? 12 : 14,
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.background = '#1a2332';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#1a2332';
+                }
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.background = '#0f1724';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#0f1724';
+                }
               }}
             >
               Approve
             </button>
             <button
-              onClick={() => setShowWarnBox(true)}
+              disabled={moderationControlsDisabled}
+              onClick={() => {
+                if (!moderationControlsDisabled) {
+                  setShowWarnBox(true);
+                }
+              }}
               style={{
                 flex: 1,
                 minWidth: isMobile ? '100%' : 120,
@@ -683,21 +920,31 @@ const CompactUI = () => {
                 color: '#f8e6b9',
                 fontWeight: 700,
                 border: '1px solid #d97706',
-                cursor: 'pointer',
+                cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                opacity: moderationControlsDisabled ? 0.6 : 1,
                 transition: 'all 0.2s ease',
                 fontSize: isMobile ? 12 : 14,
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.background = '#2d3748';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#2d3748';
+                }
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.background = '#1f2937';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#1f2937';
+                }
               }}
             >
               {source === 'post' ? 'Delete & warn' : 'Remove & warn'}
             </button>
             <button
+              disabled={moderationControlsDisabled}
               onClick={() => {
+                if (moderationControlsDisabled) {
+                  return;
+                }
+
                 if (
                   confirm(
                     source === 'post' ? 'Delete silently?' : 'Remove silently?'
@@ -715,23 +962,44 @@ const CompactUI = () => {
                 color: '#cbd5e1',
                 fontWeight: 700,
                 border: '1px solid #475569',
-                cursor: 'pointer',
+                cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                opacity: moderationControlsDisabled ? 0.6 : 1,
                 transition: 'all 0.2s ease',
                 fontSize: isMobile ? 12 : 14,
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.background = '#162032';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#162032';
+                }
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.background = '#0b1220';
+                if (!moderationControlsDisabled) {
+                  e.currentTarget.style.background = '#0b1220';
+                }
               }}
             >
               {source === 'post' ? 'Delete silently' : 'Remove silently'}
             </button>
           </div>
 
+          {actionLockStatusMessage && (
+            <div
+              style={{
+                marginTop: 12,
+                padding: '10px 12px',
+                borderRadius: 10,
+                border: '1px solid #3f3f46',
+                background: '#0b1220',
+                color: '#cbd5e1',
+                fontSize: isMobile ? 12 : 13,
+              }}
+            >
+              {actionLockStatusMessage}
+            </div>
+          )}
+
           {/* Warning Box */}
-          {showWarnBox && (
+          {showWarnBox && !actionLock.isLocked && (
             <div
               style={{
                 marginTop: 16,
@@ -760,12 +1028,14 @@ const CompactUI = () => {
                   Warning message
                 </span>
                 <button
+                  disabled={isSubmittingAction}
                   onClick={() => setShowWarnBox(false)}
                   style={{
                     border: 'none',
                     background: 'transparent',
                     color: '#94a3b8',
-                    cursor: 'pointer',
+                    cursor: isSubmittingAction ? 'not-allowed' : 'pointer',
+                    opacity: isSubmittingAction ? 0.6 : 1,
                     fontSize: isMobile ? 14 : 16,
                   }}
                 >
@@ -773,6 +1043,7 @@ const CompactUI = () => {
                 </button>
               </div>
               <textarea
+                disabled={isSubmittingAction}
                 value={warningText}
                 onChange={(e) => setWarningText(e.target.value)}
                 style={{
@@ -785,6 +1056,7 @@ const CompactUI = () => {
                   border: '1px solid #10203a',
                   resize: 'vertical',
                   fontSize: isMobile ? 12 : 14,
+                  opacity: isSubmittingAction ? 0.6 : 1,
                   boxSizing: 'border-box',
                 }}
               />
@@ -797,6 +1069,7 @@ const CompactUI = () => {
                 }}
               >
                 <button
+                  disabled={moderationControlsDisabled}
                   onClick={() => {
                     void autoGenerate();
                   }}
@@ -809,21 +1082,31 @@ const CompactUI = () => {
                     color: '#cbd5e1',
                     fontWeight: 700,
                     border: '1px solid #0ea5a0',
-                    cursor: 'pointer',
+                    cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                    opacity: moderationControlsDisabled ? 0.6 : 1,
                     transition: 'all 0.2s ease',
                     fontSize: isMobile ? 12 : 14,
                   }}
                   onMouseEnter={(e) => {
-                    e.currentTarget.style.background = '#1a2332';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#1a2332';
+                    }
                   }}
                   onMouseLeave={(e) => {
-                    e.currentTarget.style.background = '#0f1724';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#0f1724';
+                    }
                   }}
                 >
                   Auto-generate
                 </button>
                 <button
+                  disabled={moderationControlsDisabled}
                   onClick={() => {
+                    if (moderationControlsDisabled) {
+                      return;
+                    }
+
                     void sendAction('remove_warn', warningText);
                     setShowWarnBox(false);
                     setWarningText('');
@@ -837,15 +1120,20 @@ const CompactUI = () => {
                     color: '#f8e6b9',
                     fontWeight: 700,
                     border: '1px solid #d97706',
-                    cursor: 'pointer',
+                    cursor: moderationControlsDisabled ? 'not-allowed' : 'pointer',
+                    opacity: moderationControlsDisabled ? 0.6 : 1,
                     transition: 'all 0.2s ease',
                     fontSize: isMobile ? 12 : 14,
                   }}
                   onMouseEnter={(e) => {
-                    e.currentTarget.style.background = '#2d3748';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#2d3748';
+                    }
                   }}
                   onMouseLeave={(e) => {
-                    e.currentTarget.style.background = '#1f2937';
+                    if (!moderationControlsDisabled) {
+                      e.currentTarget.style.background = '#1f2937';
+                    }
                   }}
                 >
                   Send & {source === 'post' ? 'delete' : 'remove'}

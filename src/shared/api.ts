@@ -17,7 +17,15 @@ export type DecrementResponse = {
   count: number;
 };
 
-export type SummaryResponse = {
+export type ModerationAction = 'approve' | 'remove_warn' | 'remove_silent';
+
+export type ActionLockState = {
+  isActionLocked: boolean;
+  lockedAction?: ModerationAction;
+  lockedAt?: string;
+};
+
+export type SummaryResponse = ActionLockState & {
   type: 'summary';
   source: 'post' | 'comment';
   summary: string;
@@ -34,12 +42,15 @@ export type SummaryResponse = {
     text: string;
     brief: string;
   }>;
-  repliesSummary?: string;
-  replyCount?: number;
+  repliesSummary: string;
+  replyCount: number;
+  sessionId?: string;
+  postId?: string;
+  commentId?: string;
 };
 
 export type ModerateRequest = {
-  action: 'approve' | 'remove_warn' | 'remove_silent';
+  action: ModerationAction;
   message?: string;
 };
 
@@ -48,8 +59,6 @@ export type ErrorResponse = {
   message: string;
 };
 
-
-// Add these new types after the existing types
 export type ModerationContext = {
   postId?: string;
   commentId?: string;
@@ -61,4 +70,15 @@ export type ModerationContext = {
 export type ModerateResponse = {
   status: 'ok' | 'error';
   message: string;
+  code?:
+    | 'already_moderated'
+    | 'warning_delivery_failed'
+    | 'invalid_context'
+    | 'unknown_action';
+  lockedAction?: ModerationAction;
+  lockedAt?: string;
+  warningDelivery?: {
+    channel: 'modmail' | 'private_message';
+    conversationId?: string;
+  };
 };

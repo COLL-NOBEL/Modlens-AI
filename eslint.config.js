@@ -79,6 +79,12 @@ export default tseslint.config(
   {
     // Special config for .d.ts files
     files: ['src/**/*.d.ts'],
+    languageOptions: {
+      parserOptions: {
+        project: false,
+        projectService: false,
+      },
+    },
     rules: {
       '@typescript-eslint/no-floating-promises': 'off',
       '@typescript-eslint/no-unused-vars': 'off',

@@ -1,5 +1,13 @@
-import { reddit } from '@devvit/web/server';
-import type { SummaryResponse } from '../../shared/api';
+import { context, reddit } from '@devvit/web/server';
+import type {
+  ModerationAction,
+  ModerationContext,
+  SummaryResponse,
+} from '../../shared/api';
+import {
+  acquireModerationActionLock,
+  releaseModerationActionLock,
+} from './actionLock';
 
 type BatchItem = {
   id: string;
@@ -28,6 +36,49 @@ function ensurePostId(id: string): `t3_${string}` {
 function ensureCommentId(id: string): `t1_${string}` {
   return (id.startsWith('t1_') ? id : `t1_${id}`) as `t1_${string}`;
 }
+
+const resolveModerationAction = (action: BatchAction): ModerationAction => {
+  switch (action) {
+    case 'approve_all':
+      return 'approve';
+    case 'remove_warn_all':
+      return 'remove_warn';
+    case 'remove_all':
+    default:
+      return 'remove_silent';
+  }
+};
+
+const formatModerationAction = (action: ModerationAction): string => {
+  switch (action) {
+    case 'approve':
+      return 'approve';
+    case 'remove_silent':
+      return 'delete silently';
+    case 'remove_warn':
+      return 'delete and warn';
+    default:
+      return action;
+  }
+};
+
+const toModerationContext = (item: BatchItem): ModerationContext => {
+  if (item.type === 'post') {
+    return {
+      source: 'post',
+      postId: ensurePostId(item.id),
+      commentId: undefined,
+      subredditName: context.subredditName,
+    };
+  }
+
+  return {
+    source: 'comment',
+    postId: undefined,
+    commentId: ensureCommentId(item.id),
+    subredditName: context.subredditName,
+  };
+};
 
 export class BatchModerationService {
   private batch: BatchItem[] = [];
@@ -73,9 +124,7 @@ export class BatchModerationService {
     this.batch = [];
   }
 
-  async executeAction(
-    action: BatchAction
-  ): Promise<BatchResult> {
+  async executeAction(action: BatchAction): Promise<BatchResult> {
     const selectedItems = this.getSelectedItems();
     const result: BatchResult = {
       total: selectedItems.length,
@@ -84,7 +133,28 @@ export class BatchModerationService {
       details: [],
     };
 
+    const moderationAction = resolveModerationAction(action);
+
     for (const item of selectedItems) {
+      const moderationContext = toModerationContext(item);
+      const lockAttempt = await acquireModerationActionLock(moderationContext, {
+        action: moderationAction,
+        moderatorUsername: context.username,
+        moderatorId: context.userId,
+      });
+
+      if (!lockAttempt.acquired) {
+        result.failed++;
+        result.details.push({
+          id: item.id,
+          status: 'error',
+          message: lockAttempt.lock?.action
+            ? `${item.type} already moderated via ${formatModerationAction(lockAttempt.lock.action)}`
+            : `${item.type} already moderated`,
+        });
+        continue;
+      }
+
       try {
         switch (action) {
           case 'approve_all':
@@ -117,6 +187,7 @@ export class BatchModerationService {
             break;
         }
       } catch (error) {
+        await releaseModerationActionLock(moderationContext);
         result.failed++;
         result.details.push({
           id: item.id,
@@ -136,9 +207,7 @@ export class BatchModerationService {
   }
 
   getHighRiskItems(threshold: number = 70): BatchItem[] {
-    return this.batch.filter(
-      (item) => item.summary.hostilityScore >= threshold
-    );
+    return this.batch.filter((item) => item.summary.hostilityScore >= threshold);
   }
 
   getItemsWithSlang(): BatchItem[] {

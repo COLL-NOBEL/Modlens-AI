@@ -2,6 +2,7 @@ import { reddit } from '@devvit/web/server';
 import { cacheService } from './cache';
 import { createPrompts, detectContentType } from './prompts';
 import { getSlangDictionary } from './languages';
+import { getGeminiConfig } from './geminiConfig';
 
 const HOSTILITY_WORDS = [
   'kill',
@@ -17,6 +18,41 @@ const HOSTILITY_WORDS = [
   'fuck',
   'fucking',
 ];
+
+type SlangItem = {
+  term: string;
+  context: string;
+  definition: string;
+};
+
+type AggressiveComment = {
+  author: string;
+  text: string;
+  brief: string;
+};
+
+type GeminiModerationPayload = {
+  summary: string;
+  hostilityScore: number;
+  slangScore: number;
+  slangs: SlangItem[];
+  aggressiveComments: AggressiveComment[];
+  repliesSummary: string;
+  replyCount: number;
+};
+
+const AI_PAYLOAD_KEYS = [
+  'summary',
+  'hostilityScore',
+  'slangScore',
+  'slangs',
+  'aggressiveComments',
+  'repliesSummary',
+  'replyCount',
+] as const;
+
+const SLANG_KEYS = ['term', 'context', 'definition'] as const;
+const AGGRESSIVE_COMMENT_KEYS = ['author', 'text', 'brief'] as const;
 
 function basicSummary(text: string, maxLen = 300) {
   if (!text) return '';
@@ -37,11 +73,9 @@ function hostilityScore(text: string) {
 }
 
 function detectSlangs(text: string, language: string = 'English') {
-  const found: Array<{ term: string; context: string; definition: string }> =
-    [];
+  const found: SlangItem[] = [];
   if (!text) return found;
 
-  // Get language-specific slang dictionary
   const slangDict = getSlangDictionary(language);
 
   const lower = text.toLowerCase();
@@ -66,6 +100,91 @@ function ensureCommentId(id: string) {
   return (id.startsWith('t1_') ? id : `t1_${id}`) as `t1_${string}`;
 }
 
+const hasExactKeys = (
+  value: Record<string, unknown>,
+  keys: readonly string[]
+): boolean => {
+  const actualKeys = Object.keys(value).sort();
+  const expectedKeys = [...keys].sort();
+
+  if (actualKeys.length !== expectedKeys.length) {
+    return false;
+  }
+
+  return expectedKeys.every((key, index) => key === actualKeys[index]);
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const isFiniteNumberInRange = (
+  value: unknown,
+  min: number,
+  max: number
+): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+
+const isValidSlangItem = (value: unknown): value is SlangItem => {
+  if (!isRecord(value) || !hasExactKeys(value, SLANG_KEYS)) {
+    return false;
+  }
+
+  return (
+    isString(value.term) &&
+    typeof value.context === 'string' &&
+    typeof value.definition === 'string'
+  );
+};
+
+const isValidAggressiveComment = (value: unknown): value is AggressiveComment => {
+  if (!isRecord(value) || !hasExactKeys(value, AGGRESSIVE_COMMENT_KEYS)) {
+    return false;
+  }
+
+  return isString(value.author) && isString(value.text) && isString(value.brief);
+};
+
+const parseGeminiModerationPayload = (
+  rawText: string
+): GeminiModerationPayload | null => {
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+
+    if (!isRecord(parsed) || !hasExactKeys(parsed, AI_PAYLOAD_KEYS)) {
+      return null;
+    }
+
+    if (
+      !isString(parsed.summary) ||
+      !isFiniteNumberInRange(parsed.hostilityScore, 0, 100) ||
+      !isFiniteNumberInRange(parsed.slangScore, 0, 100) ||
+      !Array.isArray(parsed.slangs) ||
+      !parsed.slangs.every(isValidSlangItem) ||
+      !Array.isArray(parsed.aggressiveComments) ||
+      !parsed.aggressiveComments.every(isValidAggressiveComment) ||
+      typeof parsed.repliesSummary !== 'string' ||
+      !isFiniteNumberInRange(parsed.replyCount, 0, 10000)
+    ) {
+      return null;
+    }
+
+    return {
+      summary: parsed.summary,
+      hostilityScore: Math.round(parsed.hostilityScore),
+      slangScore: Math.round(parsed.slangScore),
+      slangs: parsed.slangs,
+      aggressiveComments: parsed.aggressiveComments,
+      repliesSummary: parsed.repliesSummary,
+      replyCount: Math.round(parsed.replyCount),
+    };
+  } catch {
+    return null;
+  }
+};
+
 async function fetchTopCommentsForPost(postId: string, limit = 5) {
   try {
     const listing = await reddit.getComments({
@@ -89,21 +208,18 @@ async function callGeminiForSummary(
   language = 'English',
   subredditName?: string
 ) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  const apiUrl = process.env.GEMINI_API_URL;
+  const { apiKey, apiUrl } = await getGeminiConfig();
 
   if (!apiKey || !apiUrl) {
     console.log('Gemini API not configured, using fallback analysis');
     return null;
   }
 
-  // Detect content type for better prompts
   const contentType = detectContentType(
-    text.split('\n')[0] || '', // First line as title
+    text.split('\n')[0] || '',
     text
   );
 
-  // Create enhanced prompts
   const promptBuilder = createPrompts({
     source,
     language,
@@ -129,6 +245,7 @@ async function callGeminiForSummary(
       maxOutputTokens: 1000,
       topP: 0.85,
       topK: 40,
+      responseMimeType: 'application/json',
     },
     safetySettings: [
       {
@@ -143,16 +260,6 @@ async function callGeminiForSummary(
   };
 
   try {
-    console.log('Calling Gemini API with enhanced prompts...');
-    console.log(
-      'Content type:',
-      contentType,
-      'Language:',
-      language,
-      'Subreddit:',
-      subredditName
-    );
-
     const response = await fetch(`${apiUrl}?key=${apiKey}`, {
       method: 'POST',
       headers: {
@@ -167,38 +274,25 @@ async function callGeminiForSummary(
       return null;
     }
 
-    const data = await response.json();
-    console.log('Gemini API response received');
+    const data = (await response.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
 
     const generatedText = data.candidates?.[0]?.content?.parts?.[0]?.text;
 
     if (!generatedText) {
-      console.error('No text in Gemini response:', JSON.stringify(data));
+      console.error('No text in Gemini response');
       return null;
     }
 
-    // Parse the JSON response
-    try {
-      let cleanedText = generatedText.trim();
-      if (cleanedText.startsWith('```json')) {
-        cleanedText = cleanedText.slice(7);
-      }
-      if (cleanedText.startsWith('```')) {
-        cleanedText = cleanedText.slice(3);
-      }
-      if (cleanedText.endsWith('```')) {
-        cleanedText = cleanedText.slice(0, -3);
-      }
-      cleanedText = cleanedText.trim();
+    const parsedPayload = parseGeminiModerationPayload(generatedText.trim());
 
-      const result = JSON.parse(cleanedText);
-      console.log('Successfully parsed Gemini response');
-      return result;
-    } catch (parseError) {
-      console.error('Failed to parse Gemini response as JSON:', parseError);
-      console.log('Raw response:', generatedText.substring(0, 200) + '...');
+    if (!parsedPayload) {
+      console.error('Gemini response failed strict JSON schema validation');
       return null;
     }
+
+    return parsedPayload;
   } catch (err) {
     console.error('Gemini API call failed:', err);
     return null;
@@ -212,10 +306,8 @@ export async function summarizePost(
 ) {
   console.log('Summarizing post:', postId, 'Language:', language);
 
-  // Create cache key
   const cacheKey = `post_summary:${postId}:${language}`;
 
-  // Try to get from cache first
   return cacheService
     .getOrSet(
       cacheKey,
@@ -223,8 +315,7 @@ export async function summarizePost(
         const post = await reddit.getPostById(ensurePostId(postId));
         const title = (post as any).title ?? '';
         const body = (post as any).body ?? '';
-        const actualSubreddit =
-          subredditName || (post as any).subredditName || '';
+        const actualSubreddit = subredditName || (post as any).subredditName || '';
 
         const topComments = await fetchTopCommentsForPost(postId, 5);
         const joined = [
@@ -233,7 +324,6 @@ export async function summarizePost(
           ...topComments.slice(0, 3).map((c) => `Comment: ${c.body}`),
         ].join('\n\n');
 
-        // Try Gemini first with enhanced prompts
         const geminiResult = await callGeminiForSummary(
           joined,
           'post',
@@ -241,37 +331,22 @@ export async function summarizePost(
           actualSubreddit
         );
 
-        if (geminiResult && typeof geminiResult === 'object') {
-          console.log('Using Gemini-powered summary');
+        if (geminiResult) {
+          console.log('Using strict Gemini summary response');
           return {
             type: 'summary' as const,
             source: 'post' as const,
-            summary: String(geminiResult.summary || basicSummary(joined, 400)),
+            summary: geminiResult.summary,
             language,
-            hostilityScore:
-              Number(geminiResult.hostilityScore) || hostilityScore(joined),
-            slangScore:
-              Number(geminiResult.slangScore) ||
-              (detectSlangs(joined, language).length
-                ? Math.min(100, detectSlangs(joined, language).length * 10)
-                : 0),
-            slangs: Array.isArray(geminiResult.slangs)
-              ? geminiResult.slangs
-              : detectSlangs(joined, language),
-            aggressiveComments: Array.isArray(geminiResult.aggressiveComments)
-              ? geminiResult.aggressiveComments
-              : topComments
-                  .filter((c) => hostilityScore(c.body) > 0)
-                  .slice(0, 5)
-                  .map((c) => ({
-                    author: c.author,
-                    text: c.body,
-                    brief: basicSummary(c.body, 140),
-                  })),
+            hostilityScore: geminiResult.hostilityScore,
+            slangScore: geminiResult.slangScore,
+            slangs: geminiResult.slangs,
+            aggressiveComments: geminiResult.aggressiveComments,
+            repliesSummary: geminiResult.repliesSummary,
+            replyCount: geminiResult.replyCount,
           };
         }
 
-        // Fallback to basic analysis
         console.log('Using fallback summary for post');
         const summaryText = basicSummary(joined, 400);
         const hostility = hostilityScore(joined);
@@ -283,9 +358,7 @@ export async function summarizePost(
           summary: summaryText,
           language,
           hostilityScore: hostility,
-          slangScore: slangItems.length
-            ? Math.min(100, slangItems.length * 10)
-            : 0,
+          slangScore: slangItems.length ? Math.min(100, slangItems.length * 10) : 0,
           slangs: slangItems,
           aggressiveComments: topComments
             .filter((c) => hostilityScore(c.body) > 0)
@@ -295,11 +368,13 @@ export async function summarizePost(
               text: c.body,
               brief: basicSummary(c.body, 140),
             })),
+          repliesSummary: '',
+          replyCount: topComments.length,
         };
       },
-      600000 // Cache for 10 minutes
+      600000
     )
-    .then((result) => result.data); // Extract just the data
+    .then((result) => result.data);
 }
 
 export async function summarizeComment(
@@ -309,10 +384,8 @@ export async function summarizeComment(
 ) {
   console.log('Summarizing comment:', commentId, 'Language:', language);
 
-  // Create cache key
   const cacheKey = `comment_summary:${commentId}:${language}`;
 
-  // Try to get from cache first
   return cacheService
     .getOrSet(
       cacheKey,
@@ -348,7 +421,6 @@ export async function summarizeComment(
           .filter(Boolean)
           .join('\n\n');
 
-        // Try Gemini first with enhanced prompts
         const geminiResult = await callGeminiForSummary(
           joined,
           'comment',
@@ -356,50 +428,41 @@ export async function summarizeComment(
           actualSubreddit
         );
 
-        if (geminiResult && typeof geminiResult === 'object') {
-          console.log('Using Gemini-powered summary');
+        if (geminiResult) {
+          console.log('Using strict Gemini summary response');
           return {
             type: 'summary' as const,
             source: 'comment' as const,
-            summary: String(geminiResult.summary || basicSummary(joined, 400)),
+            summary: geminiResult.summary,
             language,
-            hostilityScore:
-              Number(geminiResult.hostilityScore) || hostilityScore(joined),
-            slangScore:
-              Number(geminiResult.slangScore) ||
-              (detectSlangs(joined, language).length
-                ? Math.min(100, detectSlangs(joined, language).length * 10)
-                : 0),
-            slangs: Array.isArray(geminiResult.slangs)
-              ? geminiResult.slangs
-              : detectSlangs(joined, language),
-            aggressiveComments: [],
-            repliesSummary:
-              geminiResult.repliesSummary || basicSummary(repliesText, 300),
-            replyCount: Number(geminiResult.replyCount) || replies.length,
+            hostilityScore: geminiResult.hostilityScore,
+            slangScore: geminiResult.slangScore,
+            slangs: geminiResult.slangs,
+            aggressiveComments: geminiResult.aggressiveComments,
+            repliesSummary: geminiResult.repliesSummary,
+            replyCount: geminiResult.replyCount,
           };
         }
 
-        // Fallback to basic analysis
         console.log('Using fallback summary for comment');
+        const slangItems = detectSlangs(joined, language);
+
         return {
           type: 'summary' as const,
           source: 'comment' as const,
           summary: basicSummary(joined, 400),
           language,
           hostilityScore: hostilityScore(joined),
-          slangScore: detectSlangs(joined, language).length
-            ? Math.min(100, detectSlangs(joined, language).length * 10)
-            : 0,
-          slangs: detectSlangs(joined, language),
+          slangScore: slangItems.length ? Math.min(100, slangItems.length * 10) : 0,
+          slangs: slangItems,
           aggressiveComments: [],
           repliesSummary: basicSummary(repliesText, 300),
           replyCount: replies.length,
         };
       },
-      600000 // Cache for 10 minutes
+      600000
     )
-    .then((result) => result.data); // Extract just the data
+    .then((result) => result.data);
 }
 
 export default { summarizePost, summarizeComment };

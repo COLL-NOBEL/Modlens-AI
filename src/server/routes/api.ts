@@ -2,18 +2,19 @@ import { Hono } from 'hono';
 import { context } from '@devvit/web/server';
 import type { ModerateRequest, ErrorResponse } from '../../shared/api';
 import { summarizePost, summarizeComment } from '../core/summarize';
-import {
-  approveContent,
-  removeContent,
-  getContentAuthor,
-} from '../core/moderate';
-import { createWarningMessage, sendWarningToUser } from '../core/warnings';
+import { getContentAuthor } from '../core/moderate';
+import { createWarningMessage } from '../core/warnings';
+import { executeModerationAction } from '../core/executeModerationAction';
+import { getModerationLockState } from '../core/actionLock';
 import { storeContext, getContext, clearContext } from '../core/context';
 import { analyticsService } from '../core/analytics';
 import { cacheService } from '../core/cache';
 import { batchModerationService } from '../core/batchModerate';
 
 export const api = new Hono();
+
+const REDDIT_ID_PATTERN = /^[a-z0-9]+$/i;
+const REDDIT_FULLNAME_PATTERN = /^(t1|t3)_([a-z0-9]+)$/i;
 
 function getSessionId(c: any): string {
   const querySessionId = c.req.query('sessionId');
@@ -27,45 +28,98 @@ function getSessionId(c: any): string {
   return `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 }
 
+const normalizeThingId = (
+  value: string | undefined,
+  expectedPrefix: 't1' | 't3'
+) => {
+  if (!value) {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  const fullnameMatch = trimmed.match(REDDIT_FULLNAME_PATTERN);
+  if (fullnameMatch) {
+    const prefix = fullnameMatch[1]?.toLowerCase();
+    const bareId = fullnameMatch[2]?.toLowerCase();
+
+    if (!bareId || prefix !== expectedPrefix) {
+      return undefined;
+    }
+
+    return bareId;
+  }
+
+  if (!REDDIT_ID_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+
+  return trimmed.toLowerCase();
+};
+
+const toThingFullname = (bareId: string, prefix: 't1' | 't3') =>
+  `${prefix}_${bareId}` as `t1_${string}` | `t3_${string}`;
+
 api.get('/summary', async (c) => {
   const sourceParam = c.req.query('source') as string | undefined;
   const postIdQuery = c.req.query('postId') as string | undefined;
   const commentIdQuery = c.req.query('commentId') as string | undefined;
   const sessionId = getSessionId(c);
 
+  const requestedSource =
+    sourceParam === 'comment' || sourceParam === 'post' ? sourceParam : undefined;
+
   const source =
-    sourceParam === 'comment' ||
-    Boolean(commentIdQuery) ||
-    Boolean(context.commentId)
-      ? 'comment'
-      : 'post';
+    requestedSource ??
+    (commentIdQuery || (context.commentId && !postIdQuery) ? 'comment' : 'post');
 
-  const postId = postIdQuery || context.postId;
-  const commentId = commentIdQuery || context.commentId;
+  const normalizedPostId = normalizeThingId(postIdQuery ?? context.postId, 't3');
+  const normalizedCommentId = normalizeThingId(
+    commentIdQuery ?? context.commentId,
+    't1'
+  );
 
-  // Store context with the session ID
-  if (sessionId) {
-    storeContext(sessionId, {
-      postId,
-      commentId,
-      source,
-      subredditName: context.subredditName,
-    });
-  }
+  const postId = normalizedPostId
+    ? (toThingFullname(normalizedPostId, 't3') as `t3_${string}`)
+    : undefined;
+  const commentId = normalizedCommentId
+    ? (toThingFullname(normalizedCommentId, 't1') as `t1_${string}`)
+    : undefined;
 
   try {
     if (source === 'post') {
       if (!postId) {
         return c.json<ErrorResponse>(
-          { status: 'error', message: 'postId is required for post summary' },
+          {
+            status: 'error',
+            message: 'A valid postId is required for post summary.',
+          },
           400
         );
       }
+
+      storeContext(sessionId, {
+        postId,
+        commentId: undefined,
+        source: 'post',
+        subredditName: context.subredditName,
+      });
+
       const data = await summarizePost(
         postId,
         (c.req.query('language') as string) ?? 'English',
         context.subredditName
       );
+
+      const lockState = await getModerationLockState({
+        source: 'post',
+        postId,
+        commentId: undefined,
+        subredditName: context.subredditName,
+      });
 
       analyticsService.trackSummary({
         source: 'post',
@@ -76,12 +130,13 @@ api.get('/summary', async (c) => {
         slangs: data.slangs,
       });
 
-      // Return sessionId and context info in response
       return c.json(
         {
           ...data,
+          ...lockState,
           sessionId,
-          postId: postId,
+          postId,
+          commentId: undefined,
           source: 'post',
         },
         200
@@ -93,16 +148,31 @@ api.get('/summary', async (c) => {
         return c.json<ErrorResponse>(
           {
             status: 'error',
-            message: 'commentId is required for comment summary',
+            message: 'A valid commentId is required for comment summary.',
           },
           400
         );
       }
+
+      storeContext(sessionId, {
+        postId,
+        commentId,
+        source: 'comment',
+        subredditName: context.subredditName,
+      });
+
       const data = await summarizeComment(
         commentId,
         (c.req.query('language') as string) ?? 'English',
         context.subredditName
       );
+
+      const lockState = await getModerationLockState({
+        source: 'comment',
+        postId,
+        commentId,
+        subredditName: context.subredditName,
+      });
 
       analyticsService.trackSummary({
         source: 'comment',
@@ -113,13 +183,13 @@ api.get('/summary', async (c) => {
         slangs: data.slangs,
       });
 
-      // Return sessionId and context info in response
       return c.json(
         {
           ...data,
+          ...lockState,
           sessionId,
-          postId: postId,
-          commentId: commentId,
+          postId,
+          commentId,
           source: 'comment',
         },
         200
@@ -146,31 +216,39 @@ api.post('/moderate', async (c) => {
       postId?: string;
       commentId?: string;
       source?: 'post' | 'comment';
+      action?: unknown;
     };
 
     const sessionId = body.sessionId || getSessionId(c);
 
-    // Try to get context from memory first
     let modContext = getContext(sessionId);
 
-    // If not found in memory, build from request body
     if (!modContext && (body.postId || body.commentId)) {
+      const normalizedPostId = normalizeThingId(body.postId, 't3');
+      const normalizedCommentId = normalizeThingId(body.commentId, 't1');
+
+      const resolvedSource: 'post' | 'comment' =
+        body.source === 'comment' ||
+        (body.source !== 'post' && Boolean(normalizedCommentId))
+          ? 'comment'
+          : 'post';
+
       modContext = {
-        postId: body.postId,
-        commentId: body.commentId,
-        source: body.source || 'post',
+        postId: normalizedPostId
+          ? (toThingFullname(normalizedPostId, 't3') as `t3_${string}`)
+          : undefined,
+        commentId:
+          resolvedSource === 'comment' && normalizedCommentId
+            ? (toThingFullname(normalizedCommentId, 't1') as `t1_${string}`)
+            : undefined,
+        source: resolvedSource,
         subredditName: context.subredditName,
       };
+
       console.log('Built moderation context from request body');
     }
 
     if (!modContext) {
-      console.error(
-        'No moderation context found. Session:',
-        sessionId,
-        'Body:',
-        body
-      );
       return c.json<ErrorResponse>(
         {
           status: 'error',
@@ -180,80 +258,45 @@ api.post('/moderate', async (c) => {
       );
     }
 
-    console.log('Moderation request:', {
-      sessionId,
-      action: body.action,
-      context: modContext,
-    });
+    const actionCandidate = body.action;
+    const action =
+      actionCandidate === 'approve' ||
+      actionCandidate === 'remove_warn' ||
+      actionCandidate === 'remove_silent'
+        ? actionCandidate
+        : undefined;
 
-    switch (body.action) {
-      case 'approve': {
-        const result = await approveContent(modContext);
-        if (result.status === 'ok') {
-          analyticsService.trackModeration('approve');
-        }
-        clearContext(sessionId);
-        return c.json(result, result.status === 'ok' ? 200 : 400);
-      }
-
-      case 'remove_warn': {
-        const removeResult = await removeContent(modContext);
-
-        if (removeResult.status === 'error') {
-          return c.json(removeResult, 400);
-        }
-
-        analyticsService.trackModeration('remove_warn');
-
-        const authorName = await getContentAuthor(modContext);
-
-        if (authorName && body.message) {
-          const sent = await sendWarningToUser(
-            authorName,
-            body.message,
-            modContext.subredditName || 'this subreddit'
-          );
-
-          clearContext(sessionId);
-          return c.json(
-            {
-              status: 'ok',
-              message: sent
-                ? `${modContext.source === 'post' ? 'Post' : 'Comment'} removed and warning sent to u/${authorName}`
-                : `${modContext.source === 'post' ? 'Post' : 'Comment'} removed. Warning logged (messaging coming soon).`,
-            },
-            200
-          );
-        }
-
-        clearContext(sessionId);
-        return c.json(
-          {
-            status: 'ok',
-            message: `${modContext.source === 'post' ? 'Post' : 'Comment'} removed successfully.`,
-          },
-          200
-        );
-      }
-
-      case 'remove_silent': {
-        const result = await removeContent(modContext);
-        if (result.status === 'ok') {
-          analyticsService.trackModeration('remove_silent');
-        }
-        clearContext(sessionId);
-        return c.json(result, result.status === 'ok' ? 200 : 400);
-      }
-
-      default:
-        return c.json<ErrorResponse>(
-          {
-            status: 'error',
-            message: `Unknown action: ${(body as any).action}`,
-          },
-          400
-        );
+    if (!action) {
+      return c.json(
+        {
+          status: 'error',
+          code: 'unknown_action',
+          message: `Unknown action: ${String(actionCandidate)}`,
+        },
+        400
+      );
     }
+
+    const result = await executeModerationAction(modContext, action, body.message);
+
+    if (
+      result.status === 'ok' ||
+      result.code === 'already_moderated' ||
+      result.code === 'warning_delivery_failed'
+    ) {
+      clearContext(sessionId);
+    }
+
+    const statusCode =
+      result.status === 'ok'
+        ? 200
+        : result.code === 'already_moderated'
+          ? 409
+          : result.code === 'warning_delivery_failed'
+            ? 422
+            : 400;
+
+    return c.json(result, statusCode);
   } catch (_error) {
     console.error('Moderation API error:', _error);
     return c.json<ErrorResponse>(
