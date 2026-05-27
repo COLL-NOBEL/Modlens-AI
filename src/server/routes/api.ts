@@ -1,6 +1,10 @@
 import { Hono } from 'hono';
 import { context } from '@devvit/web/server';
-import type { ModerateRequest, ErrorResponse } from '../../shared/api';
+import type {
+  ModerateRequest,
+  ErrorResponse,
+  ModerationContext,
+} from '../../shared/api';
 import { summarizePost, summarizeComment } from '../core/summarize';
 import {
   approveContent,
@@ -27,43 +31,150 @@ function getSessionId(c: any): string {
   return `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 }
 
+type ModerateRequestBody = ModerateRequest & {
+  sessionId?: string;
+  postId?: string;
+  commentId?: string;
+  source?: 'post' | 'comment';
+};
+
+function normalizeThingId(id?: string | null): string | undefined {
+  if (!id) {
+    return undefined;
+  }
+  const normalized = id.trim();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized.startsWith('t3_') || normalized.startsWith('t1_')) {
+    return normalized.slice(3);
+  }
+  return normalized;
+}
+
+function ensurePostId(id: string): `t3_${string}` {
+  return (id.startsWith('t3_') ? id : `t3_${id}`) as `t3_${string}`;
+}
+
+function ensureCommentId(id: string): `t1_${string}` {
+  return (id.startsWith('t1_') ? id : `t1_${id}`) as `t1_${string}`;
+}
+
+function resolveSource(
+  source: string | undefined,
+  commentId: string | undefined
+): 'post' | 'comment' {
+  if (source === 'comment' || source === 'post') {
+    return source;
+  }
+  return commentId ? 'comment' : 'post';
+}
+
+function isNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+
+  const maybeError = error as {
+    status?: number;
+    statusCode?: number;
+    code?: string;
+    message?: string;
+  };
+
+  if (maybeError.status === 404 || maybeError.statusCode === 404) {
+    return true;
+  }
+
+  if (maybeError.code === 'NOT_FOUND') {
+    return true;
+  }
+
+  return /\b404\b|not found|does not exist/i.test(maybeError.message ?? '');
+}
+
+function buildContextFromRequest(
+  body: Partial<ModerateRequestBody>
+): { context?: ModerationContext; error?: string } {
+  const normalizedPostId = normalizeThingId(body.postId);
+  const normalizedCommentId = normalizeThingId(body.commentId);
+  const source = resolveSource(body.source, normalizedCommentId);
+
+  if (!normalizedPostId && !normalizedCommentId) {
+    return {
+      error:
+        'No postId or commentId provided in request fallback context payload',
+    };
+  }
+
+  if (source === 'post' && !normalizedPostId) {
+    return {
+      error: 'postId is required for post moderation actions',
+    };
+  }
+
+  if (source === 'comment' && !normalizedCommentId) {
+    return {
+      error: 'commentId is required for comment moderation actions',
+    };
+  }
+
+  return {
+    context: {
+      postId: normalizedPostId ? ensurePostId(normalizedPostId) : undefined,
+      commentId: normalizedCommentId
+        ? ensureCommentId(normalizedCommentId)
+        : undefined,
+      source,
+      subredditName: context.subredditName,
+    },
+  };
+}
+
 api.get('/summary', async (c) => {
   const sourceParam = c.req.query('source') as string | undefined;
-  const postIdQuery = c.req.query('postId') as string | undefined;
-  const commentIdQuery = c.req.query('commentId') as string | undefined;
+  const postIdQuery = normalizeThingId(c.req.query('postId') as string | undefined);
+  const commentIdQuery = normalizeThingId(
+    c.req.query('commentId') as string | undefined
+  );
   const sessionId = getSessionId(c);
+  const postId = postIdQuery ?? normalizeThingId(context.postId);
+  const commentId = commentIdQuery ?? normalizeThingId(context.commentId);
+  const source = resolveSource(sourceParam, commentId);
 
-  const source =
-    sourceParam === 'comment' ||
-    Boolean(commentIdQuery) ||
-    Boolean(context.commentId)
-      ? 'comment'
-      : 'post';
+  if (source === 'post' && !postId) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'postId is required for post summary' },
+      400
+    );
+  }
 
-  const postId = postIdQuery || context.postId;
-  const commentId = commentIdQuery || context.commentId;
+  if (source === 'comment' && !commentId) {
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: 'commentId is required for comment summary',
+      },
+      400
+    );
+  }
 
-  // Store context with the session ID
   if (sessionId) {
     storeContext(sessionId, {
-      postId,
-      commentId,
+      postId: postId ? ensurePostId(postId) : undefined,
+      commentId: commentId ? ensureCommentId(commentId) : undefined,
       source,
       subredditName: context.subredditName,
     });
   }
 
   try {
+    const language = (c.req.query('language') as string) ?? 'English';
+
     if (source === 'post') {
-      if (!postId) {
-        return c.json<ErrorResponse>(
-          { status: 'error', message: 'postId is required for post summary' },
-          400
-        );
-      }
       const data = await summarizePost(
-        postId,
-        (c.req.query('language') as string) ?? 'English',
+        postId!,
+        language,
         context.subredditName
       );
 
@@ -89,18 +200,9 @@ api.get('/summary', async (c) => {
     }
 
     if (source === 'comment') {
-      if (!commentId) {
-        return c.json<ErrorResponse>(
-          {
-            status: 'error',
-            message: 'commentId is required for comment summary',
-          },
-          400
-        );
-      }
       const data = await summarizeComment(
-        commentId,
-        (c.req.query('language') as string) ?? 'English',
+        commentId!,
+        language,
         context.subredditName
       );
 
@@ -126,12 +228,17 @@ api.get('/summary', async (c) => {
       );
     }
 
-    return c.json<ErrorResponse>(
-      { status: 'error', message: 'Unknown source' },
-      400
-    );
   } catch (err) {
     console.error('Error generating summary', err);
+    if (isNotFoundError(err)) {
+      return c.json<ErrorResponse>(
+        {
+          status: 'error',
+          message: source === 'comment' ? 'Comment not found' : 'Post not found',
+        },
+        404
+      );
+    }
     return c.json<ErrorResponse>(
       { status: 'error', message: 'Failed to generate summary' },
       500
@@ -141,27 +248,30 @@ api.get('/summary', async (c) => {
 
 api.post('/moderate', async (c) => {
   try {
-    const body = (await c.req.json()) as ModerateRequest & {
-      sessionId?: string;
-      postId?: string;
-      commentId?: string;
-      source?: 'post' | 'comment';
-    };
+    const body = (await c.req.json()) as ModerateRequestBody;
 
     const sessionId = body.sessionId || getSessionId(c);
 
     // Try to get context from memory first
     let modContext = getContext(sessionId);
+    const requestContextFallback = buildContextFromRequest(body);
 
-    // If not found in memory, build from request body
-    if (!modContext && (body.postId || body.commentId)) {
+    // If not found in memory, build from request body fallback
+    if (!modContext && requestContextFallback.context) {
+      modContext = requestContextFallback.context;
+      storeContext(sessionId, modContext);
+      console.log('Built moderation context from request body fallback');
+    }
+
+    // Merge missing fields from request fallback when available
+    if (modContext && requestContextFallback.context) {
       modContext = {
-        postId: body.postId,
-        commentId: body.commentId,
-        source: body.source || 'post',
-        subredditName: context.subredditName,
+        ...modContext,
+        postId: modContext.postId ?? requestContextFallback.context.postId,
+        commentId: modContext.commentId ?? requestContextFallback.context.commentId,
+        subredditName:
+          modContext.subredditName ?? requestContextFallback.context.subredditName,
       };
-      console.log('Built moderation context from request body');
     }
 
     if (!modContext) {
@@ -169,12 +279,38 @@ api.post('/moderate', async (c) => {
         'No moderation context found. Session:',
         sessionId,
         'Body:',
-        body
+        body,
+        'Fallback error:',
+        requestContextFallback.error
       );
       return c.json<ErrorResponse>(
         {
           status: 'error',
-          message: 'No moderation context found. Please reload the summary.',
+          message: requestContextFallback.error
+            ? `No moderation context found. ${requestContextFallback.error}. Please reload the summary.`
+            : 'No moderation context found. Please reload the summary.',
+        },
+        400
+      );
+    }
+
+    if (modContext.source === 'comment' && !modContext.commentId) {
+      return c.json<ErrorResponse>(
+        {
+          status: 'error',
+          message:
+            'Comment moderation context is incomplete (missing commentId). Please reload the summary.',
+        },
+        400
+      );
+    }
+
+    if (modContext.source === 'post' && !modContext.postId) {
+      return c.json<ErrorResponse>(
+        {
+          status: 'error',
+          message:
+            'Post moderation context is incomplete (missing postId). Please reload the summary.',
         },
         400
       );
@@ -266,29 +402,55 @@ api.post('/moderate', async (c) => {
 // Endpoint for AI-generated warnings
 api.post('/generate-warning', async (c) => {
   try {
-    const body = (await c.req.json()) as {
-      sessionId?: string;
-      postId?: string;
-      commentId?: string;
-      source?: 'post' | 'comment';
-    };
+    const body = (await c.req.json()) as Partial<ModerateRequestBody>;
 
     const sessionId = body.sessionId || getSessionId(c);
     let modContext = getContext(sessionId);
+    const requestContextFallback = buildContextFromRequest(body);
 
-    // If not found in memory, build from request body
-    if (!modContext && (body.postId || body.commentId)) {
+    if (!modContext && requestContextFallback.context) {
+      modContext = requestContextFallback.context;
+      storeContext(sessionId, modContext);
+    }
+
+    if (modContext && requestContextFallback.context) {
       modContext = {
-        postId: body.postId,
-        commentId: body.commentId,
-        source: body.source || 'post',
-        subredditName: context.subredditName,
+        ...modContext,
+        postId: modContext.postId ?? requestContextFallback.context.postId,
+        commentId: modContext.commentId ?? requestContextFallback.context.commentId,
+        subredditName:
+          modContext.subredditName ?? requestContextFallback.context.subredditName,
       };
     }
 
     if (!modContext) {
       return c.json<ErrorResponse>(
-        { status: 'error', message: 'No moderation context found' },
+        {
+          status: 'error',
+          message: requestContextFallback.error
+            ? `No moderation context found. ${requestContextFallback.error}.`
+            : 'No moderation context found',
+        },
+        400
+      );
+    }
+
+    if (modContext.source === 'comment' && !modContext.commentId) {
+      return c.json<ErrorResponse>(
+        {
+          status: 'error',
+          message: 'Comment context is incomplete (missing commentId)',
+        },
+        400
+      );
+    }
+
+    if (modContext.source === 'post' && !modContext.postId) {
+      return c.json<ErrorResponse>(
+        {
+          status: 'error',
+          message: 'Post context is incomplete (missing postId)',
+        },
         400
       );
     }

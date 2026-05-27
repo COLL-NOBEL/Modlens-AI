@@ -1,6 +1,6 @@
 import './index.css';
 
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LoadingSkeleton } from './components/LoadingSkeleton';
 import { ErrorDisplay } from './components/ErrorDisplay';
@@ -32,6 +32,8 @@ type SummaryData = {
   repliesSummary?: string;
   replyCount?: number;
   sessionId?: string;
+  postId?: string;
+  commentId?: string;
 };
 
 type AnalysisStep = {
@@ -48,6 +50,50 @@ const languageOptions = [
 
 type LanguageOption = (typeof languageOptions)[number]['name'];
 
+type PathIds = {
+  postId: string | undefined;
+  commentId: string | undefined;
+};
+
+type ResolvedModerationContext = {
+  source: 'post' | 'comment';
+  postId: string | undefined;
+  commentId: string | undefined;
+  sessionId: string | undefined;
+};
+
+const normalizeThingId = (thingId?: string | null): string | undefined => {
+  if (!thingId) {
+    return undefined;
+  }
+  const normalized = thingId.trim();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized.startsWith('t3_') || normalized.startsWith('t1_')) {
+    return normalized.slice(3);
+  }
+  return normalized;
+};
+
+const normalizeSessionId = (value?: string | null): string | undefined => {
+  if (!value) {
+    return undefined;
+  }
+  const normalized = value.trim();
+  return normalized || undefined;
+};
+
+const ensureThingId = (
+  thingId: string | undefined,
+  prefix: 't3_' | 't1_'
+): string | undefined => {
+  if (!thingId) {
+    return undefined;
+  }
+  return thingId.startsWith(prefix) ? thingId : `${prefix}${thingId}`;
+};
+
 const parseRedditPath = (pathname: string) => {
   const segments = pathname.split('/').filter(Boolean);
   const commentsIndex = segments.indexOf('comments');
@@ -59,35 +105,74 @@ const parseRedditPath = (pathname: string) => {
   const commentId =
     underscoreIndex >= 0 && segments.length > underscoreIndex + 1
       ? segments[underscoreIndex + 1]
-      : undefined;
+      : (() => {
+          const commentIndex = segments.indexOf('comment');
+          return commentIndex >= 0 && segments.length > commentIndex + 1
+            ? segments[commentIndex + 1]
+            : undefined;
+        })();
   return { postId, commentId };
+};
+
+const resolveModerationContext = ({
+  params,
+  pathIds,
+  summaryData,
+  sessionId,
+}: {
+  params: URLSearchParams;
+  pathIds: PathIds;
+  summaryData: SummaryData | null;
+  sessionId: string | undefined;
+}): ResolvedModerationContext => {
+  const queryPostId = normalizeThingId(params.get('postId'));
+  const queryCommentId = normalizeThingId(params.get('commentId'));
+  const pathPostId = normalizeThingId(pathIds.postId);
+  const pathCommentId = normalizeThingId(pathIds.commentId);
+  const summaryPostId = normalizeThingId(summaryData?.postId);
+  const summaryCommentId = normalizeThingId(summaryData?.commentId);
+
+  const resolvedPostId = summaryPostId ?? queryPostId ?? pathPostId;
+  const resolvedCommentId = summaryCommentId ?? queryCommentId ?? pathCommentId;
+
+  const resolvedSource: 'post' | 'comment' =
+    summaryData?.source ??
+    (params.get('source') === 'comment' || Boolean(resolvedCommentId)
+      ? 'comment'
+      : 'post');
+
+  return {
+    source: resolvedSource,
+    postId: resolvedPostId,
+    commentId: resolvedCommentId,
+    sessionId:
+      normalizeSessionId(sessionId) ??
+      normalizeSessionId(summaryData?.sessionId) ??
+      normalizeSessionId(params.get('sessionId')),
+  };
 };
 
 // Compute initial values outside component to avoid setState in effect
 const getInitialParams = () => {
   const params = new URLSearchParams(window.location.search);
   const pathIds = parseRedditPath(window.location.pathname);
-  const queryPostId = params.get('postId') ?? undefined;
-  const queryCommentId = params.get('commentId') ?? undefined;
-  const initialSource =
-    params.get('source') === 'comment' ||
-    Boolean(queryCommentId) ||
-    Boolean(pathIds.commentId)
-      ? 'comment'
-      : 'post';
+  const initialContext = resolveModerationContext({
+    params,
+    pathIds,
+    summaryData: null,
+    sessionId: params.get('sessionId') ?? undefined,
+  });
 
   return {
     params,
     pathIds,
-    queryPostId,
-    queryCommentId,
-    initialSource,
+    initialSource: initialContext.source,
   };
 };
 
 const CompactUI = () => {
   // Get initial params once
-  const initialParams = getInitialParams();
+  const initialParams = useMemo(() => getInitialParams(), []);
 
   const [status, setStatus] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
@@ -124,16 +209,21 @@ const CompactUI = () => {
   };
 
   useEffect(() => {
-    const { queryPostId, queryCommentId, initialSource, pathIds } =
-      initialParams;
+    const { params, pathIds, initialSource } = initialParams;
+
+    const initialContext = resolveModerationContext({
+      params,
+      pathIds,
+      summaryData: null,
+      sessionId: params.get('sessionId') ?? undefined,
+    });
 
     console.debug('splash parsed', {
       pathname: window.location.pathname,
       search: window.location.search,
       pathIds,
-      queryPostId,
-      queryCommentId,
       initialSource,
+      initialContext,
     });
 
     const loadSummary = async () => {
@@ -148,25 +238,33 @@ const CompactUI = () => {
           { label: 'Checking hostility...', status: 'pending' },
         ]);
 
-        const urlSessionId = new URLSearchParams(window.location.search).get(
-          'sessionId'
-        );
-        if (urlSessionId) {
-          setSessionId(urlSessionId);
-        }
+        const requestContext = resolveModerationContext({
+          params,
+          pathIds,
+          summaryData: null,
+          sessionId: params.get('sessionId') ?? undefined,
+        });
 
+        if (requestContext.sessionId) {
+          setSessionId(requestContext.sessionId);
+        }
 
         const queryParts = [
-          `source=${encodeURIComponent(initialSource)}`,
+          `source=${encodeURIComponent(requestContext.source)}`,
           `language=${encodeURIComponent(language)}`,
         ];
-        const finalPostId = queryPostId ?? pathIds.postId;
-        const finalCommentId = queryCommentId ?? pathIds.commentId;
-        if (finalPostId) {
-          queryParts.push(`postId=${encodeURIComponent(finalPostId)}`);
+        if (requestContext.postId) {
+          queryParts.push(`postId=${encodeURIComponent(requestContext.postId)}`);
         }
-        if (finalCommentId) {
-          queryParts.push(`commentId=${encodeURIComponent(finalCommentId)}`);
+        if (requestContext.commentId) {
+          queryParts.push(
+            `commentId=${encodeURIComponent(requestContext.commentId)}`
+          );
+        }
+        if (requestContext.sessionId) {
+          queryParts.push(
+            `sessionId=${encodeURIComponent(requestContext.sessionId)}`
+          );
         }
 
         setTimeout(() => {
@@ -179,7 +277,7 @@ const CompactUI = () => {
         }, 500);
 
         const response = await fetch(`/api/summary?${queryParts.join('&')}`);
-        const json = await response.json();
+        const json = (await response.json()) as any;
 
         setAnalysisSteps([
           { label: 'Fetching content...', status: 'complete' },
@@ -192,7 +290,7 @@ const CompactUI = () => {
           throw new Error(json?.message ?? 'Failed to load summary');
         }
 
-        if (json.sessionId && !sessionId) {
+        if (json.sessionId) {
           setSessionId(json.sessionId);
         }
 
@@ -218,7 +316,7 @@ const CompactUI = () => {
     };
 
     void loadSummary();
-  }, [language]);
+  }, [language, initialParams]);
 
   const sendAction = async (
     action: 'approve' | 'remove_warn' | 'remove_silent',
@@ -226,11 +324,23 @@ const CompactUI = () => {
   ) => {
     setStatus('Applying action...');
     try {
-      // Get postId/commentId from URL params directly
-      const urlParams = new URLSearchParams(window.location.search);
-      const postId = urlParams.get('postId');
-      const commentId = urlParams.get('commentId');
-      const source = urlParams.get('source') || 'post';
+      const resolvedContext = resolveModerationContext({
+        params: initialParams.params,
+        pathIds: initialParams.pathIds,
+        summaryData,
+        sessionId,
+      });
+
+      if (resolvedContext.source === 'comment' && !resolvedContext.commentId) {
+        throw new Error(
+          'Missing comment context for moderation action. Please reload the summary.'
+        );
+      }
+      if (resolvedContext.source === 'post' && !resolvedContext.postId) {
+        throw new Error(
+          'Missing post context for moderation action. Please reload the summary.'
+        );
+      }
 
       const response = await fetch('/api/moderate', {
         method: 'POST',
@@ -238,11 +348,10 @@ const CompactUI = () => {
         body: JSON.stringify({
           action,
           message,
-          sessionId: sessionId,
-          // Pass context directly in the request body
-          postId: postId ? `t3_${postId}` : undefined,
-          commentId: commentId ? `t1_${commentId}` : undefined,
-          source: source,
+          sessionId: resolvedContext.sessionId,
+          postId: ensureThingId(resolvedContext.postId, 't3_'),
+          commentId: ensureThingId(resolvedContext.commentId, 't1_'),
+          source: resolvedContext.source,
         }),
       });
 
@@ -254,9 +363,11 @@ const CompactUI = () => {
         setStatus(json.message ?? 'Action failed');
         showToast(json.message ?? 'Action failed', 'error');
       }
-    } catch (_err) {
-      setStatus('Network error');
-      showToast('Network error occurred', 'error');
+    } catch (err) {
+      const errorMessage =
+        err instanceof Error ? err.message : 'Network error occurred';
+      setStatus(errorMessage);
+      showToast(errorMessage, 'error');
     }
 
     setTimeout(() => setStatus(null), 2500);
@@ -265,27 +376,32 @@ const CompactUI = () => {
   const autoGenerate = async () => {
     try {
       setStatus('Generating AI warning...');
-      const urlParams = new URLSearchParams(window.location.search);
-      const postId = urlParams.get('postId');
-      const commentId = urlParams.get('commentId');
-      const source = urlParams.get('source') || summaryData?.source || 'post';
+      const resolvedContext = resolveModerationContext({
+        params: initialParams.params,
+        pathIds: initialParams.pathIds,
+        summaryData,
+        sessionId,
+      });
+
+      if (resolvedContext.source === 'comment' && !resolvedContext.commentId) {
+        throw new Error(
+          'Missing comment context for warning generation. Please reload the summary.'
+        );
+      }
+      if (resolvedContext.source === 'post' && !resolvedContext.postId) {
+        throw new Error(
+          'Missing post context for warning generation. Please reload the summary.'
+        );
+      }
 
       const response = await fetch('/api/generate-warning', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          sessionId: sessionId,
-          postId: postId
-            ? postId.startsWith('t3_')
-              ? postId
-              : `t3_${postId}`
-            : undefined,
-          commentId: commentId
-            ? commentId.startsWith('t1_')
-              ? commentId
-              : `t1_${commentId}`
-            : undefined,
-          source: source,
+          sessionId: resolvedContext.sessionId,
+          postId: ensureThingId(resolvedContext.postId, 't3_'),
+          commentId: ensureThingId(resolvedContext.commentId, 't1_'),
+          source: resolvedContext.source,
         }),
       });
 
@@ -300,7 +416,7 @@ const CompactUI = () => {
         );
         setStatus('Using template warning');
       }
-    } catch (_err) {
+    } catch {
       setWarningText(
         'Hello, your content was removed because it violated subreddit rules. Please review the rules before posting again.'
       );
