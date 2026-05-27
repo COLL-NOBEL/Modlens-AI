@@ -4,7 +4,11 @@ import { context, reddit } from '@devvit/web/server';
 import { summarizeComment, summarizePost } from '../core/summarize';
 import { storeContext } from '../core/context';
 import { getModerationLockState } from '../core/actionLock';
-import type { ModerationAction, ModerationContext } from '../../shared/api';
+import type {
+  ActionLockState,
+  ModerationAction,
+  ModerationContext,
+} from '../../shared/api';
 
 export const menu = new Hono();
 
@@ -219,7 +223,7 @@ const buildContextSignalsDigest = (summary: PopupSummary): string => {
 
 const buildModerationForm = (
   summary: PopupSummary,
-  lockState: ReturnType<typeof getModerationLockState>
+  lockState: ActionLockState
 ): Form => {
   const fields: FormField[] = [
     {
@@ -386,7 +390,7 @@ menu.post('/post-summary', async (c) => {
       subredditName,
     };
 
-    const lockState = getModerationLockState(moderationContext);
+    const lockState = await getModerationLockState(moderationContext);
 
     const sessionId = createSessionId();
     storeContext(sessionId, moderationContext);
@@ -479,7 +483,7 @@ menu.post('/comment-summary', async (c) => {
       subredditName,
     };
 
-    const lockState = getModerationLockState(moderationContext);
+    const lockState = await getModerationLockState(moderationContext);
 
     const sessionId = createSessionId();
     storeContext(sessionId, moderationContext);

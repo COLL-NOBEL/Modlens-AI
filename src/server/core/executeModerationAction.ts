@@ -1,3 +1,4 @@
+import { context as requestContext } from '@devvit/web/server';
 import type {
   ModerateResponse,
   ModerationAction,
@@ -7,9 +8,9 @@ import { analyticsService } from './analytics';
 import { getContentAuthor, approveContent, removeContent } from './moderate';
 import { createWarningMessage, sendWarningToUser } from './warnings';
 import {
+  acquireModerationActionLock,
   getModerationItemKey,
-  getModerationLock,
-  lockModerationAction,
+  releaseModerationActionLock,
 } from './actionLock';
 
 const getContentLabel = (source: ModerationContext['source']) =>
@@ -44,14 +45,22 @@ export async function executeModerationAction(
     };
   }
 
-  const existingLock = getModerationLock(moderationContext);
-  if (existingLock) {
+  const lockAttempt = await acquireModerationActionLock(moderationContext, {
+    action,
+    moderatorUsername: requestContext.username,
+    moderatorId: requestContext.userId,
+  });
+
+  if (!lockAttempt.acquired) {
+    const existingAction = lockAttempt.lock?.action;
     return {
       status: 'error',
       code: 'already_moderated',
-      message: `This item already has a completed moderation action (${actionToLabel(existingLock.action)}).`,
-      lockedAction: existingLock.action,
-      lockedAt: existingLock.lockedAt,
+      message: existingAction
+        ? `This item already has a completed moderation action (${actionToLabel(existingAction)}).`
+        : 'This item already has a completed moderation action.',
+      lockedAction: existingAction,
+      lockedAt: lockAttempt.lock?.lockedAt,
     };
   }
 
@@ -59,10 +68,11 @@ export async function executeModerationAction(
     const result = await approveContent(moderationContext);
 
     if (result.status === 'ok') {
-      lockModerationAction(moderationContext, 'approve');
       analyticsService.trackModeration('approve');
+      return result;
     }
 
+    await releaseModerationActionLock(moderationContext);
     return result;
   }
 
@@ -70,19 +80,20 @@ export async function executeModerationAction(
     const result = await removeContent(moderationContext);
 
     if (result.status === 'ok') {
-      lockModerationAction(moderationContext, 'remove_silent');
       analyticsService.trackModeration('remove_silent');
+      return result;
     }
 
+    await releaseModerationActionLock(moderationContext);
     return result;
   }
 
   const removeResult = await removeContent(moderationContext);
   if (removeResult.status === 'error') {
+    await releaseModerationActionLock(moderationContext);
     return removeResult;
   }
 
-  const lockRecord = lockModerationAction(moderationContext, 'remove_warn');
   analyticsService.trackModeration('remove_warn');
 
   const authorName = await getContentAuthor(moderationContext);
@@ -94,7 +105,7 @@ export async function executeModerationAction(
       code: 'warning_delivery_failed',
       message: `${contentLabel} removed, but warning delivery failed because the author could not be determined.`,
       lockedAction: 'remove_warn',
-      lockedAt: lockRecord?.lockedAt,
+      lockedAt: lockAttempt.lock?.lockedAt,
     };
   }
 
@@ -118,7 +129,7 @@ export async function executeModerationAction(
       code: 'warning_delivery_failed',
       message: `${contentLabel} removed, but warning delivery failed: ${warningResult.error || 'unknown delivery error'}.`,
       lockedAction: 'remove_warn',
-      lockedAt: lockRecord?.lockedAt,
+      lockedAt: lockAttempt.lock?.lockedAt,
     };
   }
 

@@ -114,7 +114,7 @@ api.get('/summary', async (c) => {
         context.subredditName
       );
 
-      const lockState = getModerationLockState({
+      const lockState = await getModerationLockState({
         source: 'post',
         postId,
         commentId: undefined,
@@ -167,7 +167,7 @@ api.get('/summary', async (c) => {
         context.subredditName
       );
 
-      const lockState = getModerationLockState({
+      const lockState = await getModerationLockState({
         source: 'comment',
         postId,
         commentId,
