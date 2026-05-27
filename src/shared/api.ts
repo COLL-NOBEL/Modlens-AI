@@ -47,3 +47,18 @@ export type ErrorResponse = {
   status: 'error';
   message: string;
 };
+
+
+// Add these new types after the existing types
+export type ModerationContext = {
+  postId?: string;
+  commentId?: string;
+  source: 'post' | 'comment';
+  subredditName?: string;
+  authorName?: string;
+};
+
+export type ModerateResponse = {
+  status: 'ok' | 'error';
+  message: string;
+};
