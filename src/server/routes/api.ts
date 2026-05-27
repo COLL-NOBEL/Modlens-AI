@@ -15,13 +15,16 @@ import { batchModerationService } from '../core/batchModerate';
 
 export const api = new Hono();
 
-// Generate a simple session ID from the request
 function getSessionId(c: any): string {
-  return (
-    c.req.query('sessionId') ||
-    c.req.header('x-session-id') ||
-    `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
-  );
+  const querySessionId = c.req.query('sessionId');
+  if (querySessionId) {
+    return querySessionId;
+  }
+  const headerSessionId = c.req.header('x-session-id');
+  if (headerSessionId) {
+    return headerSessionId;
+  }
+  return `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 }
 
 api.get('/summary', async (c) => {
@@ -37,16 +40,18 @@ api.get('/summary', async (c) => {
       ? 'comment'
       : 'post';
 
-  const postId = postIdQuery ?? context.postId;
-  const commentId = commentIdQuery ?? context.commentId;
+  const postId = postIdQuery || context.postId;
+  const commentId = commentIdQuery || context.commentId;
 
-  // Store context for later moderation actions
-  storeContext(sessionId, {
-    postId,
-    commentId,
-    source,
-    subredditName: context.subredditName,
-  });
+  // Store context with the session ID
+  if (sessionId) {
+    storeContext(sessionId, {
+      postId,
+      commentId,
+      source,
+      subredditName: context.subredditName,
+    });
+  }
 
   try {
     if (source === 'post') {
@@ -62,7 +67,6 @@ api.get('/summary', async (c) => {
         context.subredditName
       );
 
-      // Track analytics for post summary
       analyticsService.trackSummary({
         source: 'post',
         hostilityScore: data.hostilityScore,
@@ -72,8 +76,16 @@ api.get('/summary', async (c) => {
         slangs: data.slangs,
       });
 
-      // Add sessionId to response so frontend can use it for moderation
-      return c.json({ ...data, sessionId }, 200);
+      // Return sessionId and context info in response
+      return c.json(
+        {
+          ...data,
+          sessionId,
+          postId: postId,
+          source: 'post',
+        },
+        200
+      );
     }
 
     if (source === 'comment') {
@@ -92,7 +104,6 @@ api.get('/summary', async (c) => {
         context.subredditName
       );
 
-      // Track analytics for comment summary
       analyticsService.trackSummary({
         source: 'comment',
         hostilityScore: data.hostilityScore,
@@ -102,8 +113,17 @@ api.get('/summary', async (c) => {
         slangs: data.slangs,
       });
 
-      // Add sessionId to response so frontend can use it for moderation
-      return c.json({ ...data, sessionId }, 200);
+      // Return sessionId and context info in response
+      return c.json(
+        {
+          ...data,
+          sessionId,
+          postId: postId,
+          commentId: commentId,
+          source: 'comment',
+        },
+        200
+      );
     }
 
     return c.json<ErrorResponse>(
@@ -123,11 +143,34 @@ api.post('/moderate', async (c) => {
   try {
     const body = (await c.req.json()) as ModerateRequest & {
       sessionId?: string;
+      postId?: string;
+      commentId?: string;
+      source?: 'post' | 'comment';
     };
+
     const sessionId = body.sessionId || getSessionId(c);
-    const modContext = getContext(sessionId);
+
+    // Try to get context from memory first
+    let modContext = getContext(sessionId);
+
+    // If not found in memory, build from request body
+    if (!modContext && (body.postId || body.commentId)) {
+      modContext = {
+        postId: body.postId,
+        commentId: body.commentId,
+        source: body.source || 'post',
+        subredditName: context.subredditName,
+      };
+      console.log('Built moderation context from request body');
+    }
 
     if (!modContext) {
+      console.error(
+        'No moderation context found. Session:',
+        sessionId,
+        'Body:',
+        body
+      );
       return c.json<ErrorResponse>(
         {
           status: 'error',
@@ -223,9 +266,25 @@ api.post('/moderate', async (c) => {
 // Endpoint for AI-generated warnings
 api.post('/generate-warning', async (c) => {
   try {
-    const body = (await c.req.json()) as { sessionId?: string };
+    const body = (await c.req.json()) as {
+      sessionId?: string;
+      postId?: string;
+      commentId?: string;
+      source?: 'post' | 'comment';
+    };
+
     const sessionId = body.sessionId || getSessionId(c);
-    const modContext = getContext(sessionId);
+    let modContext = getContext(sessionId);
+
+    // If not found in memory, build from request body
+    if (!modContext && (body.postId || body.commentId)) {
+      modContext = {
+        postId: body.postId,
+        commentId: body.commentId,
+        source: body.source || 'post',
+        subredditName: context.subredditName,
+      };
+    }
 
     if (!modContext) {
       return c.json<ErrorResponse>(

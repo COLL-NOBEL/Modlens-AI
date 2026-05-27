@@ -148,6 +148,14 @@ const CompactUI = () => {
           { label: 'Checking hostility...', status: 'pending' },
         ]);
 
+        const urlSessionId = new URLSearchParams(window.location.search).get(
+          'sessionId'
+        );
+        if (urlSessionId) {
+          setSessionId(urlSessionId);
+        }
+
+
         const queryParts = [
           `source=${encodeURIComponent(initialSource)}`,
           `language=${encodeURIComponent(language)}`,
@@ -184,7 +192,7 @@ const CompactUI = () => {
           throw new Error(json?.message ?? 'Failed to load summary');
         }
 
-        if (json.sessionId) {
+        if (json.sessionId && !sessionId) {
           setSessionId(json.sessionId);
         }
 
@@ -218,6 +226,12 @@ const CompactUI = () => {
   ) => {
     setStatus('Applying action...');
     try {
+      // Get postId/commentId from URL params directly
+      const urlParams = new URLSearchParams(window.location.search);
+      const postId = urlParams.get('postId');
+      const commentId = urlParams.get('commentId');
+      const source = urlParams.get('source') || 'post';
+
       const response = await fetch('/api/moderate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -225,6 +239,10 @@ const CompactUI = () => {
           action,
           message,
           sessionId: sessionId,
+          // Pass context directly in the request body
+          postId: postId ? `t3_${postId}` : undefined,
+          commentId: commentId ? `t1_${commentId}` : undefined,
+          source: source,
         }),
       });
 
@@ -247,10 +265,28 @@ const CompactUI = () => {
   const autoGenerate = async () => {
     try {
       setStatus('Generating AI warning...');
+      const urlParams = new URLSearchParams(window.location.search);
+      const postId = urlParams.get('postId');
+      const commentId = urlParams.get('commentId');
+      const source = urlParams.get('source') || summaryData?.source || 'post';
+
       const response = await fetch('/api/generate-warning', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sessionId }),
+        body: JSON.stringify({
+          sessionId: sessionId,
+          postId: postId
+            ? postId.startsWith('t3_')
+              ? postId
+              : `t3_${postId}`
+            : undefined,
+          commentId: commentId
+            ? commentId.startsWith('t1_')
+              ? commentId
+              : `t1_${commentId}`
+            : undefined,
+          source: source,
+        }),
       });
 
       const json = await response.json();

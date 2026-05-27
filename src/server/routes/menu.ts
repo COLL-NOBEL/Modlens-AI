@@ -1,29 +1,37 @@
 import { Hono } from 'hono';
 import type { UiResponse } from '@devvit/web/shared';
 import { context, reddit } from '@devvit/web/server';
+import { storeContext } from '../core/context';
 
 const normalizeThingId = (thingId: string) =>
   thingId.startsWith('t3_') || thingId.startsWith('t1_')
     ? thingId.slice(3)
     : thingId;
 
-const buildPostAppUrl = (subredditName: string, postId: string) => {
+const buildPostAppUrl = (
+  subredditName: string,
+  postId: string,
+  sessionId: string
+) => {
   const normalizedPostId = normalizeThingId(postId);
+
   return `https://www.reddit.com/r/${subredditName}/comments/${normalizedPostId}/app/modlens-ai?source=post&postId=${encodeURIComponent(
     normalizedPostId
-  )}`;
+  )}&sessionId=${sessionId}`;
 };
 
 const buildCommentAppUrl = (
   subredditName: string,
   postId: string,
-  commentId: string
+  commentId: string,
+  sessionId: string
 ) => {
   const normalizedPostId = normalizeThingId(postId);
   const normalizedCommentId = normalizeThingId(commentId);
+
   return `https://www.reddit.com/r/${subredditName}/comments/${normalizedPostId}/_/${normalizedCommentId}/app/modlens-ai?source=comment&postId=${encodeURIComponent(
     normalizedPostId
-  )}&commentId=${encodeURIComponent(normalizedCommentId)}`;
+  )}&commentId=${encodeURIComponent(normalizedCommentId)}&sessionId=${sessionId}`;
 };
 
 export const menu = new Hono();
@@ -71,7 +79,20 @@ menu.post('/post-summary', async (c) => {
       throw new Error('Missing subredditName or postId in context');
     }
 
-    const navigateTo = buildPostAppUrl(subredditName, postId);
+    // Generate session ID and store context BEFORE navigation
+    const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const fullPostId = postId.startsWith('t3_') ? postId : `t3_${postId}`;
+
+    storeContext(sessionId, {
+      postId: fullPostId,
+      commentId: undefined,
+      source: 'post',
+      subredditName,
+    });
+
+    console.log('Menu stored context for session:', sessionId);
+
+    const navigateTo = buildPostAppUrl(subredditName, postId, sessionId);
     console.log('post-summary navigateTo', navigateTo);
 
     return c.json<UiResponse>(
@@ -157,7 +178,27 @@ menu.post('/comment-summary', async (c) => {
       throw new Error('Unable to determine parent postId for comment');
     }
 
-    const navigateTo = buildCommentAppUrl(subredditName, postId, commentId);
+    // Generate session ID and store context BEFORE navigation
+    const sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const fullCommentId = commentId.startsWith('t1_')
+      ? commentId
+      : `t1_${commentId}`;
+
+    storeContext(sessionId, {
+      postId: postId.startsWith('t3_') ? postId : `t3_${postId}`,
+      commentId: fullCommentId,
+      source: 'comment',
+      subredditName,
+    });
+
+    console.log('Menu stored context for session:', sessionId);
+
+    const navigateTo = buildCommentAppUrl(
+      subredditName,
+      postId,
+      commentId,
+      sessionId
+    );
     console.log('comment-summary navigateTo', navigateTo);
 
     return c.json<UiResponse>(
